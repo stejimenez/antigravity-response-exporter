@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Runtime & user state (never commit)
+config.json
+jobs/
+*.jsonl
+
+# OS & editor junk
+.DS_Store
+.vscode/
+.idea/

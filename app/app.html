@@ -1,0 +1,690 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';"/>
+<title>Export Response</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 14px;
+    background: var(--color-background-primary, #ffffff);
+    color: var(--color-text-primary, #1f2937);
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .wrap { max-width: 560px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+  .header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--color-border-primary, #e2e8f0);
+  }
+  .title-row { display: flex; align-items: center; gap: 8px; }
+  h1 { margin: 0; font-size: 15px; font-weight: 700; }
+  .badge {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--color-background-secondary, #eef2f7);
+    color: var(--color-text-secondary, #475569);
+    border: 1px solid var(--color-border-primary, #cbd5e1);
+  }
+  .card {
+    background: var(--color-background-secondary, #f8fafc);
+    border: 1px solid var(--color-border-primary, #e2e8f0);
+    border-radius: 8px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .card-title {
+    font-size: 11.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--color-text-secondary, #64748b);
+  }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  label { font-size: 12px; font-weight: 600; color: var(--color-text-secondary, #475569); }
+  select, input[type="text"] {
+    width: 100%;
+    padding: 7px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--color-border-primary, #cbd5e1);
+    background: var(--color-background-primary, #ffffff);
+    color: var(--color-text-primary, #1f2937);
+    font-size: 12.5px;
+    font-family: inherit;
+  }
+  .scope-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+  }
+  .scope-btn {
+    padding: 7px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--color-border-primary, #cbd5e1);
+    background: var(--color-background-primary, #ffffff);
+    color: var(--color-text-primary, #1f2937);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: center;
+  }
+  .scope-btn.active {
+    background: #1e3a5f;
+    border-color: #1e3a5f;
+    color: #ffffff;
+  }
+  .fmt-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .fmt-btn {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 10px 11px;
+    border-radius: 7px;
+    border: 1px solid var(--color-border-primary, #cbd5e1);
+    background: var(--color-background-primary, #ffffff);
+    color: var(--color-text-primary, #1f2937);
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: left;
+    transition: border-color 0.12s ease, transform 0.06s ease;
+  }
+  .fmt-btn:hover:not(:disabled) {
+    border-color: #1e3a5f;
+  }
+  .fmt-btn:active:not(:disabled) {
+    transform: translateY(1px);
+  }
+  .fmt-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+  .fmt-icon {
+    width: 24px;
+    height: 24px;
+    border-radius: 5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 10px;
+    font-weight: 800;
+    color: #ffffff;
+    flex-shrink: 0;
+  }
+  .ic-gdocs { background: #2563eb; }
+  .ic-gsheets { background: #16a34a; }
+  .ic-docx { background: #1d4ed8; }
+  .ic-xlsx { background: #15803d; }
+  .ic-pdf { background: #dc2626; }
+  .ic-png { background: #7c3aed; }
+  .fmt-meta { display: flex; flex-direction: column; line-height: 1.25; }
+  .fmt-sub { font-size: 10.5px; font-weight: 500; color: var(--color-text-secondary, #64748b); }
+  .row { display: flex; gap: 6px; align-items: center; }
+  .row input[type="text"] { flex: 1; }
+  button.small {
+    padding: 6px 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    border: 1px solid var(--color-border-primary, #cbd5e1);
+    background: var(--color-background-primary, #ffffff);
+    color: var(--color-text-primary, #1f2937);
+  }
+  button.small.primary {
+    background: #1e3a5f;
+    border-color: #1e3a5f;
+    color: #ffffff;
+  }
+  button.small:disabled { opacity: 0.55; cursor: not-allowed; }
+  .check-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    color: var(--color-text-secondary, #475569);
+    cursor: pointer;
+  }
+  .banner {
+    padding: 10px 11px;
+    border-radius: 7px;
+    font-size: 12px;
+    border: 1px solid transparent;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .banner[hidden] { display: none; }
+  .banner.info {
+    background: var(--color-background-info, #eff6ff);
+    color: var(--color-text-info, #1d4ed8);
+    border-color: var(--color-border-info, #bfdbfe);
+  }
+  .banner.success {
+    background: var(--color-background-success, #ecfdf5);
+    color: var(--color-text-success, #047857);
+    border-color: var(--color-border-success, #a7f3d0);
+  }
+  .banner.error {
+    background: var(--color-background-danger, #fef2f2);
+    color: var(--color-text-danger, #b91c1c);
+    border-color: var(--color-border-danger, #fecaca);
+  }
+  .banner-path {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    word-break: break-all;
+    opacity: 0.9;
+  }
+  .banner-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div class="title-row">
+        <h1>Export Response</h1>
+        <span id="ver-badge" class="badge">v{{VERSION}}</span>
+      </div>
+      <button id="btn-refresh" class="small" type="button">Refresh</button>
+    </div>
+
+    <div id="result-banner" class="banner info" hidden>
+      <div id="banner-msg"></div>
+      <div id="banner-path" class="banner-path" hidden></div>
+      <div id="banner-actions" class="banner-actions"></div>
+    </div>
+
+    <section class="card">
+      <div class="card-title">1. Project, Conversation &amp; Scope</div>
+      <div class="field">
+        <label for="project-select">Project</label>
+        <select id="project-select"></select>
+      </div>
+      <div class="field">
+        <label for="conv-select">Conversation (most recent first)</label>
+        <select id="conv-select"></select>
+      </div>
+      <div class="field" id="turn-field">
+        <label for="turn-select">Specific Question (optional)</label>
+        <select id="turn-select"></select>
+      </div>
+      <div class="field">
+        <label>What to export</label>
+        <div class="scope-grid" id="scope-grid">
+          <button type="button" class="scope-btn active" data-scope="last_answer">Last Answer</button>
+          <button type="button" class="scope-btn" data-scope="last_qa">Last Q&amp;A</button>
+          <button type="button" class="scope-btn" data-scope="full_conversation">Full Conversation</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">2. Click Format to Export</div>
+      <div class="fmt-grid">
+        <button type="button" class="fmt-btn" data-format="gdocs" data-kind="cloud">
+          <span class="fmt-icon ic-gdocs">DOC</span>
+          <span class="fmt-meta"><span>Google Docs</span><span class="fmt-sub">Background upload</span></span>
+        </button>
+        <button type="button" class="fmt-btn" data-format="gsheets" data-kind="cloud">
+          <span class="fmt-icon ic-gsheets">SHT</span>
+          <span class="fmt-meta"><span>Google Sheets</span><span class="fmt-sub">Multi-tab tables</span></span>
+        </button>
+        <button type="button" class="fmt-btn" data-format="docx" data-kind="local">
+          <span class="fmt-icon ic-docx">W</span>
+          <span class="fmt-meta"><span>Word (.docx)</span><span class="fmt-sub">Local · 0 tokens</span></span>
+        </button>
+        <button type="button" class="fmt-btn" data-format="xlsx" data-kind="local">
+          <span class="fmt-icon ic-xlsx">XLS</span>
+          <span class="fmt-meta"><span>Excel (.xlsx)</span><span class="fmt-sub">Local · 0 tokens</span></span>
+        </button>
+        <button type="button" class="fmt-btn" data-format="pdf" data-kind="local">
+          <span class="fmt-icon ic-pdf">PDF</span>
+          <span class="fmt-meta"><span>PDF Document</span><span class="fmt-sub">Local · 0 tokens</span></span>
+        </button>
+        <button type="button" class="fmt-btn" data-format="png" data-kind="local">
+          <span class="fmt-icon ic-png">PNG</span>
+          <span class="fmt-meta"><span>PNG Image</span><span class="fmt-sub">2x Retina · 0 tokens</span></span>
+        </button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">3. Destination &amp; Options</div>
+      <div class="field">
+        <label for="output-dir">Local Save Folder (Dropbox or local path)</label>
+        <div class="row">
+          <input id="output-dir" type="text" placeholder="~/Downloads/Antigravity Exports"/>
+          <button id="btn-save-dir" class="small primary" type="button">Save</button>
+        </div>
+      </div>
+      <label class="check-row">
+        <input id="chk-timestamps" type="checkbox"/>
+        <span>Include turn timestamps in exported documents</span>
+      </label>
+    </section>
+  </div>
+
+<script>
+(function () {
+  "use strict";
+
+  const PROTOCOL_VERSION = "2026-01-26";
+  const RAW_VERSION = "{{VERSION}}";
+  const APP_VERSION = RAW_VERSION.indexOf("VERSION") === -1 ? RAW_VERSION : "0.1.0";
+
+  class MiniMcpApp {
+    constructor(appInfo) {
+      this._appInfo = appInfo;
+      this._nextId = 1;
+      this._pending = new Map();
+      this._hostContext = null;
+      this._hostCapabilities = {};
+      this.ontoolresult = null;
+      this.onhostcontextchanged = null;
+      this._onMessage = this._onMessage.bind(this);
+    }
+    _post(msg) {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage(msg, "*");
+      }
+    }
+    _request(method, params) {
+      const id = this._nextId++;
+      return new Promise((resolve, reject) => {
+        this._pending.set(id, { resolve, reject });
+        this._post({ jsonrpc: "2.0", id, method, params });
+      });
+    }
+    _notify(method, params) {
+      this._post({ jsonrpc: "2.0", method, params: params || {} });
+    }
+    _onMessage(ev) {
+      if (ev.source !== window.parent) return;
+      const msg = ev.data;
+      if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
+      if (msg.id !== undefined && ("result" in msg || "error" in msg)) {
+        const entry = this._pending.get(msg.id);
+        if (!entry) return;
+        this._pending.delete(msg.id);
+        if (msg.error) entry.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+        else entry.resolve(msg.result);
+        return;
+      }
+      if (msg.id !== undefined && msg.method) {
+        if (msg.method === "ping" || msg.method === "ui/resource-teardown") {
+          this._post({ jsonrpc: "2.0", id: msg.id, result: {} });
+        }
+        return;
+      }
+      if (msg.method === "ui/notifications/tool-result" && this.ontoolresult) {
+        this.ontoolresult(msg.params || {});
+      } else if (msg.method === "ui/notifications/host-context-changed") {
+        this._hostContext = Object.assign({}, this._hostContext || {}, msg.params || {});
+        if (this.onhostcontextchanged) this.onhostcontextchanged(this._hostContext);
+      }
+    }
+    getHostContext() { return this._hostContext; }
+    getHostCapabilities() { return this._hostCapabilities || {}; }
+    callServerTool(params) { return this._request("tools/call", params); }
+    sendMessage(params) { return this._request("ui/message", params); }
+    openLink(url) { return this._request("ui/open-link", { url }); }
+    async connect() {
+      window.addEventListener("message", this._onMessage);
+      const res = await this._request("ui/initialize", {
+        appCapabilities: {},
+        appInfo: this._appInfo,
+        protocolVersion: PROTOCOL_VERSION,
+      });
+      this._hostContext = (res && res.hostContext) || null;
+      this._hostCapabilities = (res && res.hostCapabilities) || {};
+      this._notify("ui/notifications/initialized", {});
+    }
+  }
+
+  const app = new MiniMcpApp({ name: "Export Response", version: APP_VERSION });
+  const $ = (id) => document.getElementById(id);
+  $("ver-badge").textContent = "v" + APP_VERSION;
+
+  let projects = [];
+  let conversations = [];
+  let activeScope = "last_answer";
+  let pollTimer = null;
+  let hasInitialState = false;
+
+  function applyHostContext(ctx) {
+    if (!ctx) return;
+    if (ctx.theme) {
+      document.documentElement.dataset.theme = ctx.theme;
+      document.documentElement.style.colorScheme = ctx.theme;
+    }
+    const vars = ctx.styles && ctx.styles.variables;
+    if (vars && typeof vars === "object") {
+      for (const [k, v] of Object.entries(vars)) {
+        if (typeof v === "string") {
+          document.documentElement.style.setProperty(k.startsWith("--") ? k : "--" + k, v);
+        }
+      }
+    }
+  }
+
+  function showBanner(kind, message, pathText, actions) {
+    const el = $("result-banner");
+    el.className = "banner " + kind;
+    el.hidden = false;
+    $("banner-msg").textContent = message;
+    const pEl = $("banner-path");
+    if (pathText) {
+      pEl.textContent = pathText;
+      pEl.hidden = false;
+    } else {
+      pEl.hidden = true;
+    }
+    const aEl = $("banner-actions");
+    aEl.innerHTML = "";
+    for (const act of (actions || [])) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "small" + (act.primary ? " primary" : "");
+      btn.textContent = act.label;
+      btn.addEventListener("click", act.onClick);
+      aEl.appendChild(btn);
+    }
+  }
+
+  function setBusy(busy) {
+    for (const btn of document.querySelectorAll(".fmt-btn")) {
+      btn.disabled = busy;
+    }
+  }
+
+  function syncScopeButtons() {
+    const hasSpecific = Boolean($("turn-select").value);
+    for (const b of document.querySelectorAll(".scope-btn")) {
+      b.classList.toggle("active", !hasSpecific && b.dataset.scope === activeScope);
+    }
+  }
+
+  function renderTurns() {
+    const convId = $("conv-select").value;
+    const conv = conversations.find((c) => c.conversation_id === convId);
+    const turnSel = $("turn-select");
+    turnSel.innerHTML = "";
+    const blank = document.createElement("option");
+    blank.value = "";
+    blank.textContent = "";
+    turnSel.appendChild(blank);
+    if (conv && Array.isArray(conv.turns) && conv.turns.length) {
+      for (const t of conv.turns.slice().reverse()) {
+        const opt = document.createElement("option");
+        opt.value = String(t.turn_index);
+        opt.textContent = `#${t.turn_index}: ${t.question_preview}`;
+        turnSel.appendChild(opt);
+      }
+    }
+    turnSel.value = "";
+    syncScopeButtons();
+  }
+
+  function renderConversations() {
+    const projId = $("project-select").value;
+    const proj = projects.find((p) => p.project_id === projId);
+    const list = proj && Array.isArray(proj.conversations) ? proj.conversations : [];
+    conversations = list;
+    const sel = $("conv-select");
+    sel.innerHTML = "";
+    if (!list.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "No conversations found";
+      sel.appendChild(opt);
+    } else {
+      for (const c of list) {
+        const opt = document.createElement("option");
+        opt.value = c.conversation_id;
+        opt.textContent = `[${c.updated_label}] (${c.turn_count} Q&A) ${c.title}`;
+        sel.appendChild(opt);
+      }
+      sel.value = list[0].conversation_id;
+    }
+    renderTurns();
+  }
+
+  function applyState(data) {
+    if (!data || typeof data !== "object") return;
+    hasInitialState = true;
+    if (data.version) $("ver-badge").textContent = "v" + data.version;
+    if (data.config) {
+      $("output-dir").value = data.config.output_dir || "";
+      $("chk-timestamps").checked = Boolean(data.config.include_timestamps);
+    }
+    if (Array.isArray(data.projects)) {
+      projects = data.projects;
+    } else {
+      const flat = Array.isArray(data.conversations) ? data.conversations : [];
+      projects = flat.length
+        ? [{ project_id: "all", name: "All Projects", conversation_count: flat.length, conversations: flat }]
+        : [];
+    }
+    const projSel = $("project-select");
+    projSel.innerHTML = "";
+    if (!projects.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "No projects with responses";
+      projSel.appendChild(opt);
+    } else {
+      for (const p of projects) {
+        const opt = document.createElement("option");
+        opt.value = p.project_id;
+        const count = p.conversation_count || (p.conversations ? p.conversations.length : 0);
+        opt.textContent = `${p.name} (${count})`;
+        projSel.appendChild(opt);
+      }
+      projSel.value = projects[0].project_id;
+    }
+    activeScope = "last_answer";
+    renderConversations();
+  }
+
+  async function refreshState() {
+    try {
+      const res = await app.callServerTool({ name: "get_exporter_state", arguments: {} });
+      if (res && res.structuredContent) applyState(res.structuredContent);
+    } catch (err) {
+      showBanner("error", "Refresh failed: " + err.message);
+    }
+  }
+
+  async function saveConfig(silent) {
+    try {
+      const res = await app.callServerTool({
+        name: "save_exporter_config",
+        arguments: {
+          output_dir: $("output-dir").value.trim(),
+          include_timestamps: $("chk-timestamps").checked,
+        },
+      });
+      if (res && res.structuredContent && res.structuredContent.config) {
+        $("output-dir").value = res.structuredContent.config.output_dir || "";
+      }
+      if (!silent) showBanner("success", "Export settings saved.");
+    } catch (err) {
+      showBanner("error", "Could not save settings: " + err.message);
+    }
+  }
+
+  function pollCloudJob(jobId, label) {
+    if (pollTimer) clearInterval(pollTimer);
+    let attempts = 0;
+    pollTimer = setInterval(async () => {
+      attempts += 1;
+      if (attempts > 60) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+        showBanner("info", `${label} is still running in the background. Check your Google Drive shortly.`);
+        return;
+      }
+      try {
+        const res = await app.callServerTool({ name: "check_cloud_job", arguments: { job_id: jobId } });
+        const st = (res && res.structuredContent) || {};
+        if (st.status === "done" && st.url) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+          showBanner("success", `${label} created!`, st.url, [
+            {
+              label: `Open ${label}`,
+              primary: true,
+              onClick: () => app.openLink(st.url).catch(() => {}),
+            },
+          ]);
+        } else if (st.status === "error") {
+          clearInterval(pollTimer);
+          pollTimer = null;
+          showBanner("error", `${label} export failed: ${st.error || "Unknown error"}`);
+        }
+      } catch (_) {}
+    }, 2000);
+  }
+
+  async function handleExport(format, kind) {
+    const convId = $("conv-select").value;
+    if (!convId) {
+      showBanner("error", "Select a conversation first.");
+      return;
+    }
+    const projId = $("project-select").value;
+    const proj = projects.find((p) => p.project_id === projId);
+    const conv = conversations.find((c) => c.conversation_id === convId);
+    const projectName = proj && proj.name ? proj.name : null;
+    const conversationTitle = conv && conv.title ? conv.title : null;
+    const turnIdx = Number($("turn-select").value || 0) || null;
+    const effectiveScope = turnIdx ? "specific_qa" : activeScope;
+    setBusy(true);
+    try {
+      if (kind === "local") {
+        showBanner("info", `Exporting ${format.toUpperCase()}...`);
+        const res = await app.callServerTool({
+          name: "export_local",
+          arguments: {
+            conversation_id: convId,
+            scope: effectiveScope,
+            format,
+            turn_index: turnIdx,
+            output_dir: $("output-dir").value.trim() || null,
+            include_timestamps: $("chk-timestamps").checked,
+            project_name: projectName,
+            conversation_title: conversationTitle,
+          },
+        });
+        const out = (res && res.structuredContent) || {};
+        if (!out.ok) throw new Error("Export did not complete.");
+        const kb = Math.max(1, Math.round((out.size_bytes || 0) / 1024));
+        showBanner("success", `Saved ${out.filename} (${kb} KB)`, out.path, [
+          {
+            label: "Open File",
+            primary: true,
+            onClick: () =>
+              app
+                .callServerTool({ name: "open_local_file", arguments: { path: out.path, reveal: false } })
+                .catch((err) => showBanner("error", "Could not open file: " + (err && err.message ? err.message : String(err)))),
+          },
+          {
+            label: "Reveal in Finder",
+            primary: false,
+            onClick: () =>
+              app
+                .callServerTool({ name: "open_local_file", arguments: { path: out.path, reveal: true } })
+                .catch((err) => showBanner("error", "Could not reveal file: " + (err && err.message ? err.message : String(err)))),
+          },
+        ]);
+      } else {
+        const label = format === "gdocs" ? "Google Doc" : "Google Sheet";
+        const caps = app.getHostCapabilities();
+        if (!caps || !caps.message) {
+          showBanner(
+            "error",
+            `Open Export Response in a conversation side pane (+ menu) to upload to ${label}.`
+          );
+          return;
+        }
+        showBanner("info", `Staging ${label} and starting background upload...`);
+        const stageRes = await app.callServerTool({
+          name: "stage_cloud_export",
+          arguments: {
+            conversation_id: convId,
+            scope: effectiveScope,
+            target: format,
+            turn_index: turnIdx,
+            include_timestamps: $("chk-timestamps").checked,
+            project_name: projectName,
+            conversation_title: conversationTitle,
+          },
+        });
+        const staged = (stageRes && stageRes.structuredContent) || {};
+        if (!staged.prompt || !staged.job_id) throw new Error("Staging failed.");
+        await app.sendMessage({
+          role: "user",
+          content: [{ type: "text", text: staged.prompt }],
+          _meta: { "com.google.antigravity/message": { target: "new" } },
+        });
+        showBanner("info", `Uploading to ${label} in a silent background task...`, staged.title);
+        pollCloudJob(staged.job_id, label);
+      }
+    } catch (err) {
+      showBanner("error", "Export failed: " + (err && err.message ? err.message : String(err)));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  $("scope-grid").addEventListener("click", (ev) => {
+    const btn = ev.target.closest(".scope-btn");
+    if (!btn) return;
+    activeScope = btn.dataset.scope;
+    $("turn-select").value = "";
+    syncScopeButtons();
+  });
+
+  $("project-select").addEventListener("change", renderConversations);
+  $("conv-select").addEventListener("change", renderTurns);
+  $("turn-select").addEventListener("change", syncScopeButtons);
+  $("btn-refresh").addEventListener("click", refreshState);
+  $("btn-save-dir").addEventListener("click", () => saveConfig(false));
+  $("chk-timestamps").addEventListener("change", () => saveConfig(true));
+
+  for (const btn of document.querySelectorAll(".fmt-btn")) {
+    btn.addEventListener("click", () => handleExport(btn.dataset.format, btn.dataset.kind));
+  }
+
+  app.ontoolresult = (result) => {
+    if (result && result.structuredContent) applyState(result.structuredContent);
+  };
+  app.onhostcontextchanged = applyHostContext;
+
+  app.connect().then(() => {
+    applyHostContext(app.getHostContext());
+    setTimeout(() => {
+      if (!hasInitialState) refreshState();
+    }, 250);
+  }).catch((err) => {
+    showBanner("error", "Failed to connect to Antigravity host: " + err.message);
+  });
+})();
+</script>
+</body>
+</html>

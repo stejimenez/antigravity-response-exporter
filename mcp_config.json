@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "exporter": {
+      "command": "/bin/sh",
+      "args": [
+        "-c",
+        "exec \"$1/.venv/bin/python\" \"$1/app/server.py\"",
+        "_",
+        "${PLUGIN_ROOT}"
+      ],
+      "cwd": "${PLUGIN_ROOT}/app",
+      "env": {
+        "PYTHONUNBUFFERED": "1"
+      }
+    }
+  }
+}

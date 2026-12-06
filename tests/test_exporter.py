@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+"""Zero-network unit tests for Antigravity Response Exporter."""
+
+from __future__ import annotations
+
+import csv
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from docx import Document
+import openpyxl
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "app"))
+
+import exporter_core  # noqa: E402
+import server  # noqa: E402
+
+
+SAMPLE_TRANSCRIPT = [
+    {
+        "step_index": 0,
+        "type": "USER_INPUT",
+        "created_at": "2026-12-06T15:00:00Z",
+        "content": "<USER_REQUEST>\nSummarize Q4 revenue\n</USER_REQUEST>\n<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>",
+    },
+    {
+        "step_index": 1,
+        "type": "PLANNER_RESPONSE",
+        "created_at": "2026-12-06T15:00:02Z",
+        "thinking": "Internal thinking should never be exported",
+        "tool_calls": [{"name": "read_file"}],
+    },
+    {
+        "step_index": 2,
+        "type": "PLANNER_RESPONSE",
+        "created_at": "2026-12-06T15:00:05Z",
+        "thinking": "More internal thinking",
+        "content": (
+            "# Q4 Revenue\n\n"
+            "Summary prose here.\n\n"
+            "| Region | Revenue | FormulaCheck |\n"
+            "| :--- | ---: | :--- |\n"
+            "| North | 12000 | =SUM(A1:A2) |\n"
+            "| South | -450.50 | +cmd |\n"
+        ),
+    },
+    {
+        "step_index": 3,
+        "type": "USER_INPUT",
+        "created_at": "2026-12-06T15:05:00Z",
+        "content": "<USER_REQUEST>\nNext steps?\n</USER_REQUEST>",
+    },
+    {
+        "step_index": 4,
+        "type": "PLANNER_RESPONSE",
+        "created_at": "2026-12-06T15:05:03Z",
+        "content": "- Ship v1\n- Gather feedback\n",
+    },
+]
+
+
+class TestResponseExporter(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self._tmp.name)
+        self.brain_dir = self.tmp_path / "brain"
+        self.conv_id = "conv-test-001"
+        logs_dir = self.brain_dir / self.conv_id / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True)
+        transcript_file = logs_dir / "transcript_full.jsonl"
+        transcript_file.write_text(
+            "\n".join(json.dumps(row) for row in SAMPLE_TRANSCRIPT),
+            encoding="utf-8",
+        )
+        self.config_path = self.tmp_path / "config.json"
+        self.jobs_dir = self.tmp_path / "jobs"
+        self.out_dir = self.tmp_path / "exports"
+        exporter_core._RECENT_EXPORTS.clear()
+
+    def tearDown(self) -> None:
+        exporter_core._RECENT_EXPORTS.clear()
+        self._tmp.cleanup()
+
+    def test_parse_turns_strips_thinking_and_xml(self) -> None:
+        with patch.object(exporter_core, "BRAIN_DIR", self.brain_dir):
+            turns = exporter_core.parse_conversation_turns(self.conv_id)
+        self.assertEqual(len(turns), 2)
+        self.assertEqual(turns[0].question, "Summarize Q4 revenue")
+        self.assertNotIn("Internal thinking", turns[0].answer)
+        self.assertNotIn("ADDITIONAL_METADATA", turns[0].question)
+        self.assertEqual(turns[1].question, "Next steps?")
+
+    def test_all_four_scopes(self) -> None:
+        with patch.object(exporter_core, "BRAIN_DIR", self.brain_dir):
+            _, md_la, t_la = exporter_core.build_scoped_markdown(self.conv_id, "last_answer")
+            _, md_lqa, t_lqa = exporter_core.build_scoped_markdown(self.conv_id, "last_qa")
+            _, md_sqa, t_sqa = exporter_core.build_scoped_markdown(
+                self.conv_id, "specific_qa", turn_index=1, include_timestamps=True
+            )
+            _, md_full, t_full = exporter_core.build_scoped_markdown(self.conv_id, "full_conversation")
+
+        self.assertEqual(len(t_la), 1)
+        self.assertNotIn("Next steps?", md_la)
+        self.assertIn("Ship v1", md_la)
+
+        self.assertEqual(len(t_lqa), 1)
+        self.assertIn("Next steps?", md_lqa)
+        self.assertIn("Ship v1", md_lqa)
+
+        self.assertEqual(len(t_sqa), 1)
+        self.assertIn("Summarize Q4 revenue", md_sqa)
+        self.assertNotIn("Ship v1", md_sqa)
+
+        self.assertEqual(len(t_full), 2)
+        self.assertIn("## Turn 1", md_full)
+        self.assertIn("## Turn 2", md_full)
+
+    def test_docx_and_multisheet_xlsx_formula_safety(self) -> None:
+        with (
+            patch.object(exporter_core, "BRAIN_DIR", self.brain_dir),
+            patch.object(exporter_core, "CONFIG_PATH", self.config_path),
+        ):
+            res_docx = exporter_core.run_local_export(
+                self.conv_id, "specific_qa", "docx", turn_index=1, output_dir=str(self.out_dir)
+            )
+            res_xlsx = exporter_core.run_local_export(
+                self.conv_id, "specific_qa", "xlsx", turn_index=1, output_dir=str(self.out_dir)
+            )
+
+        self.assertTrue(Path(res_docx["path"]).is_file())
+        self.assertGreater(res_docx["size_bytes"], 2000)
+
+        wb = openpyxl.load_workbook(res_xlsx["path"])
+        self.assertIn("Summary", wb.sheetnames)
+        self.assertGreaterEqual(len(wb.sheetnames), 2)
+        table_ws = wb[wb.sheetnames[0]]
+        # Formula injection sanitized, negative numbers preserved
+        self.assertEqual(table_ws["C2"].value, "'=SUM(A1:A2)")
+        self.assertEqual(table_ws["B3"].value, "-450.50")
+        self.assertEqual(table_ws["C3"].value, "'+cmd")
+
+    def test_cloud_staging_and_server_build(self) -> None:
+        with (
+            patch.object(exporter_core, "BRAIN_DIR", self.brain_dir),
+            patch.object(exporter_core, "JOBS_DIR", self.jobs_dir),
+        ):
+            slug, md, _ = exporter_core.build_scoped_markdown(self.conv_id, "specific_qa", turn_index=1)
+            st_doc = exporter_core.stage_cloud_export("gdocs", md, slug)
+            st_sht = exporter_core.stage_cloud_export("gsheets", md, slug)
+            self.assertEqual(len(st_doc["staged_files"]), 1)
+            self.assertEqual(len(st_sht["staged_files"]), 2)
+            self.assertEqual(exporter_core.read_cloud_job(st_doc["job_id"])["status"], "pending")
+
+        mcp = server.build_server()
+        self.assertEqual(mcp.name, "response-exporter")
+        self.assertIn("MiniMcpApp", server._load_app_html())
+
+    def test_empty_user_input_does_not_duplicate_turn(self) -> None:
+        conv_id = "conv-empty-input"
+        logs_dir = self.brain_dir / conv_id / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True)
+        rows = [
+            {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>First</USER_REQUEST>"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Answer one"},
+            {"step_index": 2, "type": "USER_INPUT", "content": "<ADDITIONAL_METADATA>only metadata</ADDITIONAL_METADATA>"},
+        ]
+        (logs_dir / "transcript_full.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in rows), encoding="utf-8"
+        )
+        with patch.object(exporter_core, "BRAIN_DIR", self.brain_dir):
+            turns = exporter_core.parse_conversation_turns(conv_id)
+        self.assertEqual(len(turns), 1)
+        self.assertEqual(turns[0].question, "First")
+        self.assertEqual(turns[0].answer, "Answer one")
+
+    def test_snake_case_preserved_and_html_xss_escaped(self) -> None:
+        md = (
+            "Call `my_func_name` or export_local_file and _emphasized_ text.\n\n"
+            "[safe](https://example.com) and [evil](javascript:alert(1)) <script>bad()</script>\n"
+        )
+        rendered = exporter_core.render_styled_html(md, "Test <Title>")
+        self.assertIn("export_local_file", rendered)
+        self.assertIn("<em>emphasized</em>", rendered)
+        self.assertIn('href="https://example.com"', rendered)
+        self.assertNotIn("javascript:", rendered)
+        self.assertNotIn("<script>", rendered)
+        self.assertIn("&lt;script&gt;bad()&lt;/script&gt;", rendered)
+
+        docx_path = self.out_dir / "snake.docx"
+        exporter_core.export_docx(md, docx_path)
+        doc = Document(str(docx_path))
+        full_text = "\n".join(p.text for p in doc.paragraphs)
+        self.assertIn("export_local_file", full_text)
+        self.assertIn("emphasized", full_text)
+
+    def test_list_conversations_skips_empty_before_limit(self) -> None:
+        # Create 2 newer empty conversations so limit=1 must still find self.conv_id
+        for idx in range(2):
+            empty_dir = self.brain_dir / f"conv-empty-{idx}" / ".system_generated" / "logs"
+            empty_dir.mkdir(parents=True)
+            tp = empty_dir / "transcript_full.jsonl"
+            tp.write_text(
+                json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Unanswered"}),
+                encoding="utf-8",
+            )
+            os.utime(tp, (2_000_000_000 + idx, 2_000_000_000 + idx))
+
+        with (
+            patch.object(exporter_core, "BRAIN_DIR", self.brain_dir),
+            patch.object(exporter_core, "PROJECTS_DIR", self.tmp_path / "projects"),
+            patch.object(exporter_core, "_fetch_ls_conversations", return_value=None),
+        ):
+            convs = exporter_core.list_conversations(limit=1)
+        self.assertEqual(len(convs), 1)
+        self.assertEqual(convs[0]["conversation_id"], self.conv_id)
+
+    def test_projects_grouping_from_conversation_service(self) -> None:
+        projects_dir = self.tmp_path / "projects"
+        projects_dir.mkdir()
+        (projects_dir / "proj-a.json").write_text(
+            json.dumps({"id": "proj-a", "name": "Alpha App"}), encoding="utf-8"
+        )
+        (projects_dir / "proj-b.json").write_text(
+            json.dumps({"id": "proj-b", "name": "Beta Tool"}), encoding="utf-8"
+        )
+
+        # Create transcripts: conv-a1 (older), conv-b1 (newest), conv-no-proj (middle), conv-unanswered (skipped)
+        def write_conv(cid: str, q: str, a: str | None) -> None:
+            d = self.brain_dir / cid / ".system_generated" / "logs"
+            d.mkdir(parents=True, exist_ok=True)
+            rows = [{"step_index": 0, "type": "USER_INPUT", "content": q}]
+            if a is not None:
+                rows.append({"step_index": 1, "type": "PLANNER_RESPONSE", "content": a})
+            (d / "transcript_full.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in rows), encoding="utf-8"
+            )
+
+        write_conv("conv-a1", "Alpha prompt", "Alpha answer")
+        write_conv("conv-b1", "Beta prompt", "Beta answer")
+        write_conv("conv-no-proj", "Loose question", "Loose answer")
+        write_conv("conv-unanswered", "Still pending", None)
+
+        ls_mock = [
+            {
+                "id": "conv-unanswered",
+                "metadata": {"projectId": "proj-a"},
+                "annotations": {"title": "Should Be Skipped"},
+                "state": {"updateTime": "2026-12-06T23:59:00Z"},
+            },
+            {
+                "id": "conv-b1",
+                "metadata": {"projectId": "proj-b"},
+                "annotations": {"title": "Beta Latest Title"},
+                "state": {"updateTime": "2026-12-06T22:00:00Z"},
+            },
+            {
+                "id": "conv-no-proj",
+                "metadata": {"projectId": "outside-of-project"},
+                "annotations": {"title": ""},
+                "state": {"updateTime": "2026-12-06T21:00:00Z"},
+            },
+            {
+                "id": "conv-a1",
+                "metadata": {"projectId": "proj-a"},
+                "annotations": {"title": "Alpha Clean Title"},
+                "state": {"updateTime": "2026-12-06T20:00:00Z"},
+            },
+        ]
+
+        with (
+            patch.object(exporter_core, "BRAIN_DIR", self.brain_dir),
+            patch.object(exporter_core, "PROJECTS_DIR", projects_dir),
+            patch.object(exporter_core, "_fetch_ls_conversations", return_value=ls_mock),
+        ):
+            projects, flat = exporter_core.list_projects_with_conversations(limit=100)
+
+        self.assertEqual([p["name"] for p in projects], ["Beta Tool", "No Project", "Alpha App"])
+        self.assertEqual(projects[0]["conversations"][0]["title"], "Beta Latest Title")
+        # Fallback to first prompt when annotations.title is empty
+        self.assertEqual(projects[1]["conversations"][0]["title"], "Loose question")
+        self.assertEqual(len(flat), 3)
+
+    def test_projects_disk_fallback_matches_folder_uri(self) -> None:
+        projects_dir = self.tmp_path / "projects"
+        projects_dir.mkdir()
+        (projects_dir / "proj-x.json").write_text(
+            json.dumps(
+                {
+                    "id": "proj-x",
+                    "name": "Export App",
+                    "projectResources": {"resources": [{"folderUri": "file:///work/Export%20App"}]},
+                }
+            ),
+            encoding="utf-8",
+        )
+        d = self.brain_dir / "conv-disk-1" / ".system_generated" / "logs"
+        d.mkdir(parents=True)
+        rows = [
+            {"step_index": 0, "type": "USER_INPUT", "content": "Check /work/Export App/server.py"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Looks good."},
+        ]
+        (d / "transcript_full.jsonl").write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+
+        with (
+            patch.object(exporter_core, "BRAIN_DIR", self.brain_dir),
+            patch.object(exporter_core, "PROJECTS_DIR", projects_dir),
+            patch.object(exporter_core, "_fetch_ls_conversations", return_value=None),
+        ):
+            projects, _ = exporter_core.list_projects_with_conversations(limit=100)
+
+        names = {p["name"] for p in projects}
+        self.assertIn("Export App", names)
+        self.assertIn("No Project", names)
+
+    def test_save_and_load_config_permissions(self) -> None:
+        with patch.object(exporter_core, "CONFIG_PATH", self.config_path):
+            saved = exporter_core.save_config(output_dir=str(self.out_dir), include_timestamps=True)
+            loaded = exporter_core.load_config()
+        self.assertEqual(saved["output_dir"], str(self.out_dir))
+        self.assertTrue(loaded["include_timestamps"])
+        mode = stat.S_IMODE(self.config_path.stat().st_mode)
+        self.assertEqual(mode, 0o600)
+
+    def test_open_exported_path_guard_and_recent_unsaved_dir(self) -> None:
+        saved_dir = self.tmp_path / "saved_exports"
+        unsaved_dir = self.tmp_path / "unsaved_exports"
+        outside_file = self.tmp_path / "secret.txt"
+        outside_file.write_text("do not open", encoding="utf-8")
+
+        with (
+            patch.object(exporter_core, "BRAIN_DIR", self.brain_dir),
+            patch.object(exporter_core, "CONFIG_PATH", self.config_path),
+            patch.object(exporter_core.subprocess, "run") as mock_run,
+        ):
+            exporter_core.save_config(output_dir=str(saved_dir))
+            # Path outside configured dir and not recently exported must be rejected
+            with self.assertRaises(ValueError):
+                exporter_core.open_exported_path(str(outside_file))
+
+            # Exporting to an unsaved custom directory should still allow opening that file
+            res = exporter_core.run_local_export(
+                self.conv_id, "last_answer", "docx", output_dir=str(unsaved_dir)
+            )
+            opened = exporter_core.open_exported_path(str(res["path"]), reveal=True)
+            self.assertTrue(opened["ok"])
+            mock_run.assert_called_once()
+            self.assertEqual(mock_run.call_args[0][0][:2], ["open", "-R"])
+
+    def test_cloud_staging_permissions_quote_strip_and_pruning(self) -> None:
+        md = "> **Quoted** `code` note\n"
+        with patch.object(exporter_core, "JOBS_DIR", self.jobs_dir):
+            # Pre-populate 3 old job directories and prune to keep 2
+            for idx in range(3):
+                d = self.jobs_dir / f"old_{idx}"
+                d.mkdir(parents=True)
+                os.utime(d, (1_700_000_000 + idx, 1_700_000_000 + idx))
+            exporter_core._prune_old_jobs(max_keep=2)
+            remaining = sorted(p.name for p in self.jobs_dir.iterdir() if p.is_dir())
+            self.assertEqual(remaining, ["old_1", "old_2"])
+
+            staged = exporter_core.stage_cloud_export("gsheets", md, "quote-test")
+            status_path = Path(str(staged["status_file"]))
+            self.assertEqual(stat.S_IMODE(status_path.stat().st_mode), 0o600)
+
+            csv_path = Path(staged["staged_files"][0]["path"])
+            with csv_path.open("r", encoding="utf-8") as f:
+                rows = list(csv.reader(f))
+            self.assertEqual(rows[1][1], "Quoted code note")
+
+    def test_header_footer_all_non_png_formats(self) -> None:
+        long_conv = "A Very Long Conversation Title That Should Be Truncated To Keep Header On One Line"
+        long_q = "one two three four five six seven eight nine ten eleven twelve"
+        meta_spec = exporter_core.ExportMeta(
+            project_name="Alpha & Co",
+            conversation_title=long_conv,
+            specific_question=exporter_core._words_preview(long_q, 10),
+            filename="20261206_181500_test_specific_qa.docx",
+            exported_at="2026-12-06 18:15",
+        )
+        hdr = exporter_core._format_header_text(meta_spec, max_chars=95)
+        self.assertLessEqual(len(hdr), 95)
+        self.assertTrue(hdr.startswith("Alpha & Co - "))
+        self.assertTrue(hdr.endswith(" - one two three four five six seven eight nine ten..."))
+        self.assertIn("...", hdr.split(" - ")[1])
+
+        # No Project fallback without specific question
+        meta_no_proj = exporter_core.ExportMeta(
+            project_name="",
+            conversation_title="Quick Chat",
+            specific_question="",
+            filename="20261206_181500_quick_last_answer.pdf",
+            exported_at="2026-12-06 18:15",
+        )
+        self.assertEqual(exporter_core._format_header_text(meta_no_proj), "No Project - Quick Chat")
+
+        # Word (.docx) header/footer + divider borders + PAGE/NUMPAGES fields
+        docx_path = self.out_dir / meta_spec.filename
+        exporter_core.export_docx("# Heading\n\nBody text.", docx_path, meta=meta_spec)
+        doc = Document(str(docx_path))
+        sec = doc.sections[0]
+        hdr_p = sec.header.paragraphs[0]
+        ftr_tbl = sec.footer.tables[0]
+        self.assertEqual(hdr_p.text, exporter_core._format_header_text(meta_spec))
+        self.assertIn("w:bottom", hdr_p._p.xml)
+        self.assertEqual(ftr_tbl.cell(0, 0).text, meta_spec.filename)
+        self.assertEqual(ftr_tbl.cell(0, 1).text, "2026-12-06 18:15")
+        self.assertIn("w:top", ftr_tbl._tbl.xml)
+        self.assertIn("PAGE", ftr_tbl.cell(0, 2)._tc.xml)
+        self.assertIn("NUMPAGES", ftr_tbl.cell(0, 2)._tc.xml)
+
+        # Excel (.xlsx) print header/footer on every sheet + Export Info as last tab
+        xlsx_meta = exporter_core.ExportMeta(
+            project_name="Alpha & Co",
+            conversation_title="Q4 Review",
+            specific_question="Summarize Q4 revenue",
+            filename="20261206_181500_q4_specific_qa.xlsx",
+            exported_at="2026-12-06 18:15",
+        )
+        xlsx_path = self.out_dir / xlsx_meta.filename
+        exporter_core.export_xlsx("# Data\n\n| A | B |\n| - | - |\n| 1 | 2 |\n", xlsx_path, meta=xlsx_meta)
+        wb = openpyxl.load_workbook(str(xlsx_path))
+        self.assertEqual(wb.sheetnames[-1], "Export Info")
+        info_ws = wb["Export Info"]
+        info_dict = {
+            info_ws.cell(row=r, column=1).value: info_ws.cell(row=r, column=2).value
+            for r in range(2, info_ws.max_row + 1)
+        }
+        self.assertEqual(info_dict["Project"], "Alpha & Co")
+        self.assertEqual(info_dict["Conversation"], "Q4 Review")
+        self.assertEqual(info_dict["Specific Question"], "Summarize Q4 revenue")
+        self.assertEqual(info_dict["File Name"], xlsx_meta.filename)
+        self.assertEqual(info_dict["Exported At"], "2026-12-06 18:15")
+        for ws in wb.worksheets:
+            self.assertIn("Alpha && Co", ws.oddHeader.left.text)
+            self.assertEqual(ws.oddFooter.left.text, xlsx_meta.filename)
+            self.assertEqual(ws.oddFooter.center.text, "2026-12-06 18:15")
+            self.assertEqual(ws.oddFooter.right.text, "Page &P of &N")
+
+        # PDF HTML includes @page margin boxes; PNG HTML (meta=None) does not
+        pdf_html = exporter_core.render_styled_html("Hello", "Title", meta=meta_no_proj)
+        self.assertIn("@top-left", pdf_html)
+        self.assertIn("No Project - Quick Chat", pdf_html)
+        self.assertIn("@bottom-left", pdf_html)
+        self.assertIn(meta_no_proj.filename, pdf_html)
+        self.assertIn("@bottom-center", pdf_html)
+        self.assertIn("2026-12-06 18:15", pdf_html)
+        self.assertIn('content: "Page " counter(page) " of " counter(pages);', pdf_html)
+
+        png_html = exporter_core.render_styled_html("Hello", "Title")
+        self.assertNotIn("@top-left", png_html)
+        self.assertNotIn("@bottom-left", png_html)
+
+        # Cloud staging: gdocs inline header/footer & gsheets Export Info as last tab
+        with patch.object(exporter_core, "JOBS_DIR", self.jobs_dir):
+            gdocs_meta = exporter_core.ExportMeta(
+                project_name="Proj X",
+                conversation_title="Conv Y",
+                specific_question="What is the status?",
+                exported_at="2026-12-06 18:15",
+            )
+            st_doc = exporter_core.stage_cloud_export("gdocs", "# Body\n\nText.", "status", meta=gdocs_meta)
+            doc_text = Path(st_doc["staged_files"][0]["path"]).read_text(encoding="utf-8")
+            self.assertTrue(doc_text.startswith("Proj X - Conv Y - What is the status?\n\n---\n\n"))
+            self.assertIn(f"\n\n---\n\n{st_doc['title']} | 2026-12-06 18:15\n", doc_text)
+
+            gsheets_meta = exporter_core.ExportMeta(
+                project_name="Proj X",
+                conversation_title="Conv Y",
+                exported_at="2026-12-06 18:15",
+            )
+            st_sht = exporter_core.stage_cloud_export(
+                "gsheets", "# Data\n\n| K | V |\n| - | - |\n| a | 1 |\n", "status", meta=gsheets_meta
+            )
+            self.assertEqual(st_sht["staged_files"][-1]["name"], "Export Info")
+            with Path(st_sht["staged_files"][-1]["path"]).open("r", encoding="utf-8") as f:
+                info_rows = dict(list(csv.reader(f))[1:])
+            self.assertEqual(info_rows["Project"], "Proj X")
+            self.assertEqual(info_rows["Conversation"], "Conv Y")
+            self.assertEqual(info_rows["File Name"], st_sht["title"])
+            self.assertEqual(info_rows["Exported At"], "2026-12-06 18:15")
+            self.assertNotIn("Specific Question", info_rows)
+
+
+if __name__ == "__main__":
+    unittest.main()
