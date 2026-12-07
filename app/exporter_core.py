@@ -4,7 +4,7 @@ Standalone Antigravity Response Exporter core module.
 
 Parses Antigravity conversation transcripts (clean User prompts + Final Assistant
 answers only), manages plugin configuration, and exports to DOCX, XLSX, PDF, PNG,
-and staged Markdown/CSV payloads for Google Docs / Google Sheets background upload.
+JSON, Markdown, and staged Markdown/CSV payloads for Google Docs / Google Sheets background upload.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import urllib.error
@@ -39,6 +40,7 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = PLUGIN_ROOT / "config.json"
 JOBS_DIR = PLUGIN_ROOT / "jobs"
 BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
+SUMMARIES_DB = Path.home() / ".gemini" / "antigravity" / "conversation_summaries.db"
 PROJECTS_DIR = Path.home() / ".gemini" / "config" / "projects"
 DEFAULT_OUTPUT_DIR = Path.home() / "Downloads" / "Antigravity Exports"
 CHROME_BIN = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
@@ -57,6 +59,8 @@ _INLINE_TOKEN_RE = re.compile(
 )
 _RECENT_EXPORTS: set[Path] = set()
 _MAX_RETAINED_JOBS = 25
+MAX_EXPORT_FILENAME_LEN = 55
+MAX_FOOTER_FILENAME_LEN = 42
 
 
 @dataclass
@@ -105,6 +109,52 @@ def _format_header_text(meta: ExportMeta, max_chars: int = 105) -> str:
     return f"{proj} - {conv_short} - {spec}" if spec else f"{proj} - {conv_short}"
 
 
+def _format_footer_filename(filename: str, max_chars: int = MAX_FOOTER_FILENAME_LEN) -> str:
+    """Middle-truncate a filename for single-line footers while keeping start and tail/extension."""
+    name = (filename or "").strip()
+    if len(name) <= max_chars or max_chars < 8:
+        return name
+    avail = max_chars - 3
+    suffix = Path(name).suffix
+    tail_len = min(max(len(suffix) + 6, 10), avail // 2)
+    head_len = avail - tail_len
+    head = name[:head_len].rstrip("-_ ")
+    if not head:
+        head = name[:head_len]
+    return f"{head}...{name[-tail_len:]}"
+
+
+def _slugify_title(text: str, max_len: int = 42) -> str:
+    raw = re.sub(r"[^a-zA-Z0-9]+", "-", (text or "").strip()).strip("-").lower()
+    if max_len <= 0:
+        return ""
+    return raw[:max_len].strip("-") or "response"
+
+
+def _build_export_filename(
+    stamp: str,
+    slug_source: str,
+    scope: str,
+    ext: str,
+    max_len: int = MAX_EXPORT_FILENAME_LEN,
+) -> str:
+    """Build YYYYMMDD_HHMMSS_<slug>_<scope>.<ext> capped to max_len by trimming the slug."""
+    overhead = len(stamp) + 1 + 1 + len(scope) + 1 + len(ext)
+    avail_slug = max(1, max_len - overhead)
+    slug = _slugify_title(slug_source, max_len=avail_slug)
+    if len(slug) > avail_slug:
+        slug = slug[:avail_slug].strip("-") or "r"
+    return f"{stamp}_{slug}_{scope}.{ext}"
+
+
+def _lookup_conversation_title(conv_id: str) -> str:
+    db_meta = _load_db_conversation_meta()
+    row = db_meta.get(conv_id)
+    if row is not None:
+        return str(row.get("title") or "").strip()
+    return ""
+
+
 def _resolve_export_context(
     conv_id: str,
     turns: list[QATurn],
@@ -121,7 +171,7 @@ def _resolve_export_context(
             else str(projects_map.get(pid, {}).get("name") or f"Project {pid[:8]}")
         )
 
-    conv = (conversation_title or "").strip()
+    conv = (conversation_title or "").strip() or _lookup_conversation_title(conv_id)
     if not conv:
         if turns:
             first_q = re.sub(r"\s+", " ", turns[0].question).strip()
@@ -327,11 +377,20 @@ def load_projects() -> dict[str, dict[str, object]]:
             for item in resources:
                 if not isinstance(item, dict):
                     continue
-                uri = str(item.get("folderUri") or "").strip()
-                if uri.startswith("file://"):
-                    decoded = urllib.parse.unquote(urllib.parse.urlparse(uri).path)
-                    if decoded:
-                        folder_paths.append(decoded)
+                uris: list[str] = []
+                top_uri = str(item.get("folderUri") or "").strip()
+                if top_uri:
+                    uris.append(top_uri)
+                for val in item.values():
+                    if isinstance(val, dict):
+                        nested_uri = str(val.get("folderUri") or "").strip()
+                        if nested_uri:
+                            uris.append(nested_uri)
+                for uri in uris:
+                    if uri.startswith("file://"):
+                        decoded = urllib.parse.unquote(urllib.parse.urlparse(uri).path)
+                        if decoded and decoded not in folder_paths:
+                            folder_paths.append(decoded)
         name = str(raw.get("name") or "").strip()
         if not name and folder_paths:
             name = Path(folder_paths[0]).name
@@ -368,6 +427,50 @@ def _fetch_ls_conversations(limit: int = 100) -> list[dict[str, object]] | None:
         return convs if isinstance(convs, list) else []
     except Exception:
         return None
+
+
+def _load_db_conversation_meta() -> dict[str, dict[str, object]]:
+    """Read authoritative project_id, title, parent, and mtime from Antigravity's local SQLite DB."""
+    if not SUMMARIES_DB.is_file():
+        return {}
+    con: sqlite3.Connection | None = None
+    try:
+        db_uri = f"{SUMMARIES_DB.resolve().as_uri()}?mode=ro"
+        con = sqlite3.connect(db_uri, uri=True, timeout=2.0)
+        archived_ids: set[str] = set()
+        try:
+            for (cid,) in con.execute(
+                "SELECT DISTINCT conversation_id FROM conversations_fts WHERE archived != 0"
+            ):
+                if cid:
+                    archived_ids.add(str(cid))
+        except sqlite3.Error:
+            pass
+
+        meta: dict[str, dict[str, object]] = {}
+        for cid, title, project_id, parent_id, last_mod in con.execute(
+            "SELECT conversation_id, title, project_id, parent_conversation_id, last_modified_time "
+            "FROM conversation_summaries"
+        ):
+            cid_str = str(cid or "").strip()
+            if not cid_str:
+                continue
+            meta[cid_str] = {
+                "title": str(title or "").strip(),
+                "project_id": str(project_id or "").strip() or NO_PROJECT_ID,
+                "parent_conversation_id": str(parent_id or "").strip(),
+                "archived": cid_str in archived_ids,
+                "mtime": _parse_iso_epoch(str(last_mod or "")),
+            }
+        return meta
+    except Exception:
+        return {}
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
 
 
 def _infer_project_from_transcript(conv_id: str, projects_map: dict[str, dict[str, object]]) -> str:
@@ -470,6 +573,7 @@ def list_projects_with_conversations(
             api_title = str(ann.get("title") or "").strip()
             entries.append(_build_conversation_entry(conv_id, turns, mtime, proj_id, proj_name, api_title=api_title))
     elif BRAIN_DIR.is_dir():
+        db_meta = _load_db_conversation_meta()
         candidates: list[tuple[float, str]] = []
         for child in BRAIN_DIR.iterdir():
             if not child.is_dir():
@@ -478,9 +582,17 @@ def list_projects_with_conversations(
             if tp is None:
                 continue
             try:
-                mtime = tp.stat().st_mtime
+                file_mtime = tp.stat().st_mtime
             except OSError:
                 continue
+            row_meta = db_meta.get(child.name)
+            if row_meta is not None:
+                if row_meta.get("parent_conversation_id") or row_meta.get("archived"):
+                    continue
+                db_mtime = row_meta.get("mtime")
+                mtime = float(db_mtime) if isinstance(db_mtime, (int, float)) else file_mtime
+            else:
+                mtime = file_mtime
             candidates.append((mtime, child.name))
         candidates.sort(key=lambda x: x[0], reverse=True)
         for mtime, conv_id in candidates:
@@ -489,13 +601,19 @@ def list_projects_with_conversations(
             turns = parse_conversation_turns(conv_id)
             if not turns:
                 continue
-            proj_id = _infer_project_from_transcript(conv_id, projects_map)
+            row_meta = db_meta.get(conv_id)
+            if row_meta is not None:
+                proj_id = str(row_meta.get("project_id") or "").strip() or NO_PROJECT_ID
+                api_title = str(row_meta.get("title") or "").strip()
+            else:
+                proj_id = _infer_project_from_transcript(conv_id, projects_map)
+                api_title = ""
             proj_name = (
                 NO_PROJECT_NAME
                 if proj_id == NO_PROJECT_ID
                 else str(projects_map.get(proj_id, {}).get("name") or f"Project {proj_id[:8]}")
             )
-            entries.append(_build_conversation_entry(conv_id, turns, mtime, proj_id, proj_name))
+            entries.append(_build_conversation_entry(conv_id, turns, mtime, proj_id, proj_name, api_title=api_title))
 
     entries.sort(key=lambda c: float(c["updated_at"]), reverse=True)
 
@@ -534,6 +652,7 @@ def build_scoped_markdown(
     scope: str,
     turn_index: int | None = None,
     include_timestamps: bool = False,
+    conversation_title: str | None = None,
 ) -> tuple[str, str, list[QATurn]]:
     """Return (title_slug, markdown_text, selected_turns)."""
     turns = parse_conversation_turns(conv_id)
@@ -577,7 +696,8 @@ def build_scoped_markdown(
                 parts.append("---")
         md = "\n\n".join(parts).strip()
 
-    slug = re.sub(r"[^a-zA-Z0-9]+", "-", title_base.strip())[:42].strip("-").lower() or "response"
+    preferred_title = (conversation_title or "").strip()
+    slug = _slugify_title(preferred_title or title_base, max_len=42)
     return slug, md, selected
 
 
@@ -880,7 +1000,7 @@ def _apply_docx_header_footer(section, meta: ExportMeta) -> None:
         p.paragraph_format.space_before = Pt(4)
         p.paragraph_format.space_after = Pt(0)
 
-    r_left = cells[0].paragraphs[0].add_run(meta.filename)
+    r_left = cells[0].paragraphs[0].add_run(_format_footer_filename(meta.filename))
     r_left.font.name = "Calibri"
     r_left.font.size = Pt(8.5)
     r_left.font.color.rgb = muted
@@ -1059,7 +1179,7 @@ def _apply_excel_header_footer(ws, meta: ExportMeta) -> None:
     ws.oddHeader.left.size = 8
     ws.oddHeader.left.color = "64748B"
 
-    ws.oddFooter.left.text = _escape_excel_hf(meta.filename)
+    ws.oddFooter.left.text = _escape_excel_hf(_format_footer_filename(meta.filename))
     ws.oddFooter.left.size = 8
     ws.oddFooter.left.color = "64748B"
 
@@ -1172,7 +1292,7 @@ def render_styled_html(md: str, title: str, meta: ExportMeta | None = None) -> s
 
     if meta is not None:
         hdr_css = _css_string(_format_header_text(meta))
-        fn_css = _css_string(meta.filename)
+        fn_css = _css_string(_format_footer_filename(meta.filename))
         ts_css = _css_string(meta.exported_at)
         page_css = f"""  @page {{
     margin: 22mm 14mm 20mm 14mm;
@@ -1380,6 +1500,71 @@ def export_png(md: str, dest: Path, title: str) -> Path:
     return dest
 
 
+def export_json(
+    turns: list[QATurn],
+    dest: Path,
+    scope: str,
+    conv_id: str,
+    meta: ExportMeta | None = None,
+    include_timestamps: bool = False,
+) -> Path:
+    """Export scoped turns and metadata as structured UTF-8 JSON."""
+    turn_rows: list[dict[str, object]] = []
+    for t in turns:
+        if scope == "last_answer":
+            item: dict[str, object] = {
+                "turn_index": t.turn_index,
+                "answer": t.answer.strip(),
+            }
+            if include_timestamps and t.answer_time:
+                item["answer_time"] = t.answer_time
+        else:
+            item = {
+                "turn_index": t.turn_index,
+                "question": t.question.strip(),
+                "answer": t.answer.strip(),
+            }
+            if include_timestamps:
+                if t.question_time:
+                    item["question_time"] = t.question_time
+                if t.answer_time:
+                    item["answer_time"] = t.answer_time
+        turn_rows.append(item)
+
+    metadata: dict[str, object] = {
+        "project": (meta.project_name if meta and meta.project_name else NO_PROJECT_NAME),
+        "conversation_id": conv_id,
+        "conversation_title": (meta.conversation_title if meta else ""),
+        "scope": scope,
+        "filename": (meta.filename if meta and meta.filename else dest.name),
+        "exported_at": (meta.exported_at if meta and meta.exported_at else datetime.now().strftime("%Y-%m-%d %H:%M")),
+    }
+    if meta and meta.specific_question:
+        metadata["specific_question"] = meta.specific_question
+
+    payload = {
+        "metadata": metadata,
+        "turns": turn_rows,
+    }
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return dest
+
+
+def export_markdown(md: str, dest: Path, meta: ExportMeta | None = None) -> Path:
+    """Export scoped Markdown with optional inline header and footer matching Google Docs."""
+    content = md.strip()
+    if meta is not None:
+        header_line = _format_header_text(meta)
+        footer_line = f"{meta.filename or dest.name} | {meta.exported_at}"
+        doc_md = f"{header_line}\n\n---\n\n{content}\n\n---\n\n{footer_line}\n"
+    else:
+        doc_md = content + "\n"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(doc_md, encoding="utf-8")
+    return dest
+
+
 def _prune_old_jobs(max_keep: int = _MAX_RETAINED_JOBS) -> None:
     if not JOBS_DIR.is_dir():
         return
@@ -1531,24 +1716,43 @@ def run_local_export(
     cfg = load_config()
     out_dir = Path(output_dir or str(cfg["output_dir"])).expanduser()
     inc_ts = bool(cfg["include_timestamps"] if include_timestamps is None else include_timestamps)
-    slug, md, turns = build_scoped_markdown(conv_id, scope, turn_index=turn_index, include_timestamps=inc_ts)
+    resolved_title = (conversation_title or "").strip() or _lookup_conversation_title(conv_id)
+    slug, md, turns = build_scoped_markdown(
+        conv_id,
+        scope,
+        turn_index=turn_index,
+        include_timestamps=inc_ts,
+        conversation_title=resolved_title or None,
+    )
 
     now = datetime.now()
     stamp = now.strftime("%Y%m%d_%H%M%S")
     fmt_norm = fmt.strip().lower()
-    ext_map = {"docx": "docx", "word": "docx", "xlsx": "xlsx", "xls": "xlsx", "excel": "xlsx", "pdf": "pdf", "png": "png"}
+    ext_map = {
+        "docx": "docx",
+        "word": "docx",
+        "xlsx": "xlsx",
+        "xls": "xlsx",
+        "excel": "xlsx",
+        "pdf": "pdf",
+        "png": "png",
+        "json": "json",
+        "md": "md",
+        "markdown": "md",
+    }
     ext = ext_map.get(fmt_norm)
     if not ext:
         raise ValueError(f"Unsupported local format: {fmt}")
 
-    dest = out_dir / f"{stamp}_{slug}_{scope}.{ext}"
+    filename = _build_export_filename(stamp, resolved_title or slug, scope, ext)
+    dest = out_dir / filename
     meta = build_export_meta(
         conv_id=conv_id,
         scope=scope,
         turns=turns,
         filename=dest.name,
         project_name=project_name,
-        conversation_title=conversation_title,
+        conversation_title=resolved_title or conversation_title,
         exported_at=now.strftime("%Y-%m-%d %H:%M"),
     )
     if ext == "docx":
@@ -1559,6 +1763,10 @@ def run_local_export(
         export_pdf(md, dest, title=slug.replace("-", " ").title(), meta=meta)
     elif ext == "png":
         export_png(md, dest, title=slug.replace("-", " ").title())
+    elif ext == "json":
+        export_json(turns, dest, scope=scope, conv_id=conv_id, meta=meta, include_timestamps=inc_ts)
+    elif ext == "md":
+        export_markdown(md, dest, meta=meta)
 
     _RECENT_EXPORTS.add(dest.resolve())
     return {

@@ -1,22 +1,23 @@
 # Antigravity Response Exporter
 
-> **Status:** Beta (`v0.1.0`, [Semantic Versioning](https://semver.org/))  
+> **Status:** Beta (`v0.2.0`, [Semantic Versioning](https://semver.org/))  
 > **License:** [MIT](LICENSE)
 
-Standalone Google Antigravity MCP App plugin that adds a 1-click **Export Response** panel to the Antigravity side pane (`+` menu) and left sidebar. Export clean conversation turns to Word (`.docx`), Excel (`.xlsx`), PDF (`.pdf`), 2x Retina PNG (`.png`), Google Docs, and Google Sheets without spending LLM tokens on local formats.
+Standalone Google Antigravity MCP App plugin that adds a 1-click **Export Response** panel to the Antigravity side pane (`+` menu) and left sidebar. Export clean conversation turns to Word (`.docx`), Excel (`.xlsx`), PDF (`.pdf`), 2x Retina PNG (`.png`), JSON (`.json`), Markdown (`.md`), Google Docs, and Google Sheets without spending LLM tokens on local formats.
 
 ## Features
 
 - **Project & Conversation Grouping:** Lists active projects sorted by latest response, with conversations ordered most-recent-first inside each project (plus a `No Project` group for loose conversations).
 - **4 Export Scopes:** Export the **Last Answer**, **Last Q&A**, a **Specific Question** (chosen from numbered prompt previews), or the **Full Conversation**.
 - **Clean Transcript Parsing:** Reads Antigravity conversation transcripts from `~/.gemini/antigravity/brain/<conversation-id>/.system_generated/logs/` and exports only clean user prompts and final assistant answers (strips internal thinking, tool calls, and XML wrappers), with an optional turn-timestamps toggle.
-- **6 One-Click Formats:**
-  - **Local (0 LLM tokens, instant):** Word (`.docx`), Excel (`.xlsx`), PDF (`.pdf`), and 2x Retina PNG (`.png`).
+- **8 One-Click Formats:**
+  - **Local (0 LLM tokens, instant):** Word (`.docx`), Excel (`.xlsx`), PDF (`.pdf`), 2x Retina PNG (`.png`), structured JSON (`.json`), and Markdown (`.md`).
   - **Cloud (hybrid, zero extra OAuth):** Google Docs and Google Sheets reuse Antigravity's connected `gdocs` / `gsheets` plugins via a silent background task and display the live Google link in the side pane.
-- **Document Headers & Footers (all formats except PNG):**
+- **Document Headers & Footers (all document formats except PNG and JSON):**
   - **Header (single line + bottom rule):** `{Project} - {Conversation}`, plus up to 10 words of the selected specific question when exporting a specific turn (truncates the conversation title with `...` to stay on one line).
-  - **Footer (top rule + 3-zone layout):** Exported file name (left), export timestamp `YYYY-MM-DD HH:MM` (center), and `Page X of Y` (right on Word, PDF, and Excel).
+  - **Footer (top rule + 3-zone layout):** Exported file name (left, middle-truncated to 42 characters if needed to prevent overlap), export timestamp `YYYY-MM-DD HH:MM` (center), and `Page X of Y` (right on Word, PDF, and Excel). Markdown (`.md`) and Google Docs use an inline header and footer separated by `---`. Saved filenames use the Antigravity conversation title and are capped at 55 characters.
   - **PNG (`.png`):** Clean content capture with no header or footer.
+  - **JSON (`.json`):** Structured `metadata` (`project`, `conversation_id`, `conversation_title`, `scope`, `filename`, `exported_at`) and `turns` array.
 - **Smart Multi-Sheet Spreadsheets:** Each Markdown table becomes its own formatted worksheet (with formula-injection protection, freeze panes, and auto-filters), followed by a `Summary` sheet for prose/Q&A and an `Export Info` sheet placed last.
 - **Configurable Local Destination:** Save exports to any local or cloud-synced folder (such as Dropbox or `~/Downloads/Antigravity Exports`), stored in `0600` `config.json` inside the installed plugin directory.
 
@@ -62,7 +63,7 @@ After installation, click **`+`** in the Antigravity side pane and select **Expo
 .
 ├── app/
 │   ├── app.html          # Sandboxed MCP App side-pane UI
-│   ├── exporter_core.py  # Transcript parser + DOCX/XLSX/PDF/PNG/cloud exporters
+│   ├── exporter_core.py  # Transcript parser + DOCX/XLSX/PDF/PNG/JSON/MD/cloud exporters
 │   └── server.py         # FastMCP stdio server
 ├── assets/
 │   └── logo.svg          # Plugin icon

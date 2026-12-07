@@ -131,6 +131,8 @@
   .ic-xlsx { background: #15803d; }
   .ic-pdf { background: #dc2626; }
   .ic-png { background: #7c3aed; }
+  .ic-json { background: #d97706; }
+  .ic-md { background: #334155; }
   .fmt-meta { display: flex; flex-direction: column; line-height: 1.25; }
   .fmt-sub { font-size: 10.5px; font-weight: 500; color: var(--color-text-secondary, #64748b); }
   .row { display: flex; gap: 6px; align-items: center; }
@@ -260,6 +262,14 @@
           <span class="fmt-icon ic-png">PNG</span>
           <span class="fmt-meta"><span>PNG Image</span><span class="fmt-sub">2x Retina · 0 tokens</span></span>
         </button>
+        <button type="button" class="fmt-btn" data-format="json" data-kind="local">
+          <span class="fmt-icon ic-json">JSON</span>
+          <span class="fmt-meta"><span>JSON (.json)</span><span class="fmt-sub">Local · 0 tokens</span></span>
+        </button>
+        <button type="button" class="fmt-btn" data-format="md" data-kind="local">
+          <span class="fmt-icon ic-md">MD</span>
+          <span class="fmt-meta"><span>Markdown (.md)</span><span class="fmt-sub">Local · 0 tokens</span></span>
+        </button>
       </div>
     </section>
 
@@ -285,7 +295,7 @@
 
   const PROTOCOL_VERSION = "2026-01-26";
   const RAW_VERSION = "{{VERSION}}";
-  const APP_VERSION = RAW_VERSION.indexOf("VERSION") === -1 ? RAW_VERSION : "0.1.0";
+  const APP_VERSION = RAW_VERSION.indexOf("VERSION") === -1 ? RAW_VERSION : "0.2.0";
 
   class MiniMcpApp {
     constructor(appInfo) {
@@ -594,7 +604,7 @@
         const out = (res && res.structuredContent) || {};
         if (!out.ok) throw new Error("Export did not complete.");
         const kb = Math.max(1, Math.round((out.size_bytes || 0) / 1024));
-        showBanner("success", `Saved ${out.filename} (${kb} KB)`, out.path, [
+        showBanner("success", `Saved ${out.filename} (${kb} KB)`, "", [
           {
             label: "Open File",
             primary: true,

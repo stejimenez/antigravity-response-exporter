@@ -7,6 +7,7 @@ import csv
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -319,6 +320,82 @@ class TestResponseExporter(unittest.TestCase):
         self.assertIn("Export App", names)
         self.assertIn("No Project", names)
 
+    def test_projects_git_folder_and_summaries_db_enrichment(self) -> None:
+        projects_dir = self.tmp_path / "projects"
+        projects_dir.mkdir()
+        (projects_dir / "proj-git.json").write_text(
+            json.dumps(
+                {
+                    "id": "proj-git",
+                    "name": "Office Mac MCP",
+                    "projectResources": {
+                        "resources": [
+                            {"gitFolder": {"folderUri": "file:///work/Office%20Mac%20MCP"}},
+                            {"folderUri": "file:///work/StressTest"},
+                        ]
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        def write_conv(cid: str, q: str, a: str) -> None:
+            d = self.brain_dir / cid / ".system_generated" / "logs"
+            d.mkdir(parents=True)
+            rows = [
+                {"step_index": 0, "type": "USER_INPUT", "content": q},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "content": a},
+            ]
+            (d / "transcript_full.jsonl").write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+
+        # Conversation in DB with authoritative project_id & title (even without folder path in text)
+        write_conv("conv-db-1", "Will these skills collide?", "No collision.")
+        # Brand-new conversation not yet in DB, matched via nested gitFolder.folderUri
+        write_conv("conv-git-only", "Inspect /work/Office Mac MCP/README.md", "Done.")
+        # Subagent conversation in DB should be skipped
+        write_conv("conv-subagent", "Subagent task", "Subagent result")
+        # Archived conversation in DB should be skipped
+        write_conv("conv-archived", "Old task", "Old result")
+
+        db_path = self.tmp_path / "conversation_summaries.db"
+        con = sqlite3.connect(str(db_path))
+        con.execute(
+            "CREATE TABLE conversation_summaries ("
+            "conversation_id TEXT PRIMARY KEY, title TEXT, project_id TEXT, "
+            "parent_conversation_id TEXT, last_modified_time TEXT)"
+        )
+        con.execute("CREATE TABLE conversations_fts (conversation_id TEXT, archived INTEGER)")
+        con.executemany(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)",
+            [
+                ("conv-db-1", "Claude Office Skills MCP Collision", "proj-git", "", "2026-12-07 05:30:39+00:00"),
+                ("conv-subagent", "Child Run", "proj-git", "conv-db-1", "2026-12-07 05:31:00+00:00"),
+                ("conv-archived", "Archived Chat", "proj-git", "", "2026-12-07 05:29:00+00:00"),
+            ],
+        )
+        con.execute("INSERT INTO conversations_fts VALUES (?, ?)", ("conv-archived", 1))
+        con.commit()
+        con.close()
+
+        with (
+            patch.object(exporter_core, "BRAIN_DIR", self.brain_dir),
+            patch.object(exporter_core, "PROJECTS_DIR", projects_dir),
+            patch.object(exporter_core, "SUMMARIES_DB", db_path),
+            patch.object(exporter_core, "_fetch_ls_conversations", return_value=None),
+        ):
+            projects, flat = exporter_core.list_projects_with_conversations(limit=100)
+
+        office = next(p for p in projects if p["name"] == "Office Mac MCP")
+        office_ids = [c["conversation_id"] for c in office["conversations"]]
+        self.assertIn("conv-db-1", office_ids)
+        self.assertIn("conv-git-only", office_ids)
+        self.assertNotIn("conv-subagent", office_ids)
+        self.assertNotIn("conv-archived", office_ids)
+        db_entry = next(c for c in office["conversations"] if c["conversation_id"] == "conv-db-1")
+        self.assertEqual(db_entry["title"], "Claude Office Skills MCP Collision")
+        self.assertNotIn("conv-subagent", [c["conversation_id"] for c in flat])
+        self.assertNotIn("conv-archived", [c["conversation_id"] for c in flat])
+
     def test_save_and_load_config_permissions(self) -> None:
         with patch.object(exporter_core, "CONFIG_PATH", self.config_path):
             saved = exporter_core.save_config(output_dir=str(self.out_dir), include_timestamps=True)
@@ -486,6 +563,152 @@ class TestResponseExporter(unittest.TestCase):
             self.assertEqual(info_rows["File Name"], st_sht["title"])
             self.assertEqual(info_rows["Exported At"], "2026-12-06 18:15")
             self.assertNotIn("Specific Question", info_rows)
+
+    def test_filename_cap_title_slug_and_footer_truncation(self) -> None:
+        # Saved filename uses Antigravity conversation_title and stays <= 55 chars across all scopes
+        long_title = "In Office Mac MCP Project The Last Conversation Was Missing From Export Menu"
+        with (
+            patch.object(exporter_core, "BRAIN_DIR", self.brain_dir),
+            patch.object(exporter_core, "CONFIG_PATH", self.config_path),
+            patch.object(exporter_core, "SUMMARIES_DB", self.tmp_path / "missing.db"),
+        ):
+            for scope in ("last_answer", "last_qa", "specific_qa", "full_conversation"):
+                for fmt in ("docx", "xlsx", "json"):
+                    res = exporter_core.run_local_export(
+                        self.conv_id,
+                        scope,
+                        fmt,
+                        turn_index=1 if scope == "specific_qa" else None,
+                        output_dir=str(self.out_dir),
+                        conversation_title=long_title,
+                    )
+                    fname = str(res["filename"])
+                    self.assertLessEqual(len(fname), exporter_core.MAX_EXPORT_FILENAME_LEN, msg=fname)
+                    self.assertIn("in-office", fname)
+                    self.assertTrue(fname.endswith(f"_{scope}.{fmt}"))
+
+        # Footer truncation middle-truncates > 42 chars while keeping extension, applied to PDF/XLSX/DOCX
+        overlong_name = "20261207_004552_in-office-mac-mcp-project-the-last-convers_specific_qa.pdf"
+        short_footer = exporter_core._format_footer_filename(overlong_name)
+        self.assertLessEqual(len(short_footer), exporter_core.MAX_FOOTER_FILENAME_LEN)
+        self.assertIn("...", short_footer)
+        self.assertTrue(short_footer.startswith("20261207_004552_"))
+        self.assertTrue(short_footer.endswith(".pdf"))
+
+        meta_long = exporter_core.ExportMeta(
+            project_name="Alpha",
+            conversation_title="Long Title",
+            filename=overlong_name,
+            exported_at="2026-12-07 00:45",
+        )
+        pdf_html = exporter_core.render_styled_html("Hello", "Title", meta=meta_long)
+        self.assertIn(f'content: "{short_footer}";', pdf_html)
+        self.assertNotIn(overlong_name, pdf_html)
+
+        docx_name = overlong_name.replace(".pdf", ".docx")
+        meta_docx = exporter_core.ExportMeta(
+            project_name="Alpha",
+            conversation_title="Long Title",
+            filename=docx_name,
+            exported_at="2026-12-07 00:45",
+        )
+        docx_path = self.out_dir / "long_footer.docx"
+        exporter_core.export_docx("Body", docx_path, meta=meta_docx)
+        doc = Document(str(docx_path))
+        self.assertEqual(
+            doc.sections[0].footer.tables[0].cell(0, 0).text,
+            exporter_core._format_footer_filename(docx_name),
+        )
+
+        xlsx_name = overlong_name.replace(".pdf", ".xlsx")
+        meta_xlsx = exporter_core.ExportMeta(
+            project_name="Alpha",
+            conversation_title="Long Title",
+            filename=xlsx_name,
+            exported_at="2026-12-07 00:45",
+        )
+        xlsx_path = self.out_dir / "long_footer.xlsx"
+        exporter_core.export_xlsx("Body", xlsx_path, meta=meta_xlsx)
+        wb = openpyxl.load_workbook(str(xlsx_path))
+        self.assertEqual(wb["Summary"].oddFooter.left.text, exporter_core._format_footer_filename(xlsx_name))
+        # Export Info tab preserves the full untruncated filename
+        info_ws = wb["Export Info"]
+        info_dict = {
+            info_ws.cell(row=r, column=1).value: info_ws.cell(row=r, column=2).value
+            for r in range(2, info_ws.max_row + 1)
+        }
+        self.assertEqual(info_dict["File Name"], xlsx_name)
+
+    def test_json_export_scopes_and_timestamps(self) -> None:
+        with (
+            patch.object(exporter_core, "BRAIN_DIR", self.brain_dir),
+            patch.object(exporter_core, "CONFIG_PATH", self.config_path),
+            patch.object(exporter_core, "SUMMARIES_DB", self.tmp_path / "missing.db"),
+        ):
+            res_full = exporter_core.run_local_export(
+                self.conv_id,
+                "full_conversation",
+                "json",
+                output_dir=str(self.out_dir),
+                include_timestamps=True,
+                project_name="Antigravity Export",
+                conversation_title="Fixing PDF Export Filename Overlap",
+            )
+            data_full = json.loads(Path(str(res_full["path"])).read_text(encoding="utf-8"))
+            self.assertEqual(data_full["metadata"]["project"], "Antigravity Export")
+            self.assertEqual(data_full["metadata"]["conversation_id"], self.conv_id)
+            self.assertEqual(data_full["metadata"]["conversation_title"], "Fixing PDF Export Filename Overlap")
+            self.assertEqual(data_full["metadata"]["scope"], "full_conversation")
+            self.assertEqual(data_full["metadata"]["filename"], res_full["filename"])
+            self.assertEqual(len(data_full["turns"]), 2)
+            self.assertEqual(data_full["turns"][0]["question"], "Summarize Q4 revenue")
+            self.assertIn("question_time", data_full["turns"][0])
+            self.assertIn("answer_time", data_full["turns"][0])
+
+            res_last = exporter_core.run_local_export(
+                self.conv_id,
+                "last_answer",
+                "json",
+                output_dir=str(self.out_dir),
+                include_timestamps=False,
+                conversation_title="Fixing PDF Export Filename Overlap",
+            )
+            data_last = json.loads(Path(str(res_last["path"])).read_text(encoding="utf-8"))
+            self.assertEqual(len(data_last["turns"]), 1)
+            self.assertNotIn("question", data_last["turns"][0])
+            self.assertNotIn("answer_time", data_last["turns"][0])
+            self.assertIn("Ship v1", data_last["turns"][0]["answer"])
+
+        self.assertIn('data-format="json"', server._load_app_html())
+
+    def test_markdown_export_and_clean_local_banner(self) -> None:
+        with (
+            patch.object(exporter_core, "BRAIN_DIR", self.brain_dir),
+            patch.object(exporter_core, "CONFIG_PATH", self.config_path),
+            patch.object(exporter_core, "SUMMARIES_DB", self.tmp_path / "missing.db"),
+        ):
+            res_md = exporter_core.run_local_export(
+                self.conv_id,
+                "specific_qa",
+                "md",
+                turn_index=1,
+                output_dir=str(self.out_dir),
+                project_name="Antigravity Export",
+                conversation_title="Fixing PDF Export Filename Overlap",
+            )
+            fname = str(res_md["filename"])
+            self.assertTrue(fname.endswith("_specific_qa.md"))
+            self.assertLessEqual(len(fname), exporter_core.MAX_EXPORT_FILENAME_LEN)
+            md_text = Path(str(res_md["path"])).read_text(encoding="utf-8")
+            self.assertTrue(
+                md_text.startswith("Antigravity Export - Fixing PDF Export Filename Overlap - Summarize Q4 revenue\n\n---\n\n")
+            )
+            self.assertIn("### Question\n\nSummarize Q4 revenue", md_text)
+            self.assertIn(f"\n\n---\n\n{fname} | ", md_text)
+
+        html = server._load_app_html()
+        self.assertIn('data-format="md"', html)
+        self.assertIn('showBanner("success", `Saved ${out.filename} (${kb} KB)`, "", [', html)
 
 
 if __name__ == "__main__":

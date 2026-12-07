@@ -4,6 +4,17 @@ All notable changes to **Antigravity Response Exporter** are documented in this 
 
 This project adheres to [Semantic Versioning](https://semver.org/). Versions `0.x.y` denote beta software.
 
+## [0.2.0] - 2026-12-07 (Beta)
+
+### Added
+- Structured JSON (`.json`) local zero-token exporter (`metadata` + `turns`, with optional turn timestamps) and side-pane UI button.
+- Markdown (`.md`) local zero-token exporter with inline header and footer matching Google Docs, plus side-pane UI button (8 balanced format buttons).
+
+### Changed
+- Saved export filenames now derive their slug from Antigravity's sidebar conversation title (falling back to `conversation_summaries.db` and then the prompt text) and trim the slug so the total filename never exceeds 55 characters.
+- Document footers across PDF, Excel (`.xlsx`), and Word (`.docx`) middle-truncate displayed filenames over 42 characters while preserving the start and tail/extension, preventing overlap with the centered timestamp (full filenames remain intact on disk and in Excel's `Export Info` sheet).
+- Removed the redundant full file path line from the local export success banner in the side pane, keeping the filename, size, **Open File**, and **Reveal in Finder** actions.
+
 ## [0.1.0] - 2026-12-06 (Beta)
 
 ### Added

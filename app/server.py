@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Lightweight standalone Antigravity MCP App server for exporting conversation
-responses to Word (.docx), Excel (.xlsx), PDF, PNG, Google Docs, and Google Sheets.
+responses to Word (.docx), Excel (.xlsx), PDF, PNG, JSON, Markdown, Google Docs, and Google Sheets.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from mcp.types import CallToolResult, TextContent
 
 import exporter_core
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 APP_URI = "ui://response-exporter/app.html"
 APP_HTML_PATH = Path(__file__).resolve().parent / "app.html"
 
@@ -87,7 +87,7 @@ def build_server() -> MCPServer:
         name="response-exporter",
         instructions=(
             "Antigravity side-pane UI for 1-click export of conversation turns to "
-            "Google Docs, Google Sheets, Word (.docx), Excel (.xlsx), PDF, and PNG. "
+            "Google Docs, Google Sheets, Word (.docx), Excel (.xlsx), PDF, PNG, JSON, and Markdown. "
             "Call open_response_exporter when the user wants to open the Export Response panel."
         ),
     )
@@ -173,7 +173,11 @@ def build_server() -> MCPServer:
         cfg = exporter_core.load_config()
         inc_ts = bool(cfg["include_timestamps"] if include_timestamps is None else include_timestamps)
         slug, md, turns = exporter_core.build_scoped_markdown(
-            conversation_id, scope, turn_index=turn_index, include_timestamps=inc_ts
+            conversation_id,
+            scope,
+            turn_index=turn_index,
+            include_timestamps=inc_ts,
+            conversation_title=conversation_title,
         )
         meta = exporter_core.build_export_meta(
             conv_id=conversation_id,
