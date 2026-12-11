@@ -710,6 +710,84 @@ class TestResponseExporter(unittest.TestCase):
         self.assertIn('data-format="md"', html)
         self.assertIn('showBanner("success", `Saved ${out.filename} (${kb} KB)`, "", [', html)
 
+    def test_escaped_dollars_nested_file_links_and_home_path_scrubbing(self) -> None:
+        md = (
+            "## Live Executive Summary KPIs (In USD \\$1,000's)\n\n"
+            "| Metric | Value |\n"
+            "| :--- | :--- |\n"
+            "| Net Present Value (NPV) | (\\$3,225) |\n\n"
+            "Prior \\$2,000 R&D excluded; code `awk '$1'` and `/Users/alice/raw_code.py` kept verbatim.\n\n"
+            "Bare prose path: /Users/alice/Workspace/CapEx_Stress.xlsx and [Docs](https://example.com/Users/guide).\n\n"
+            "*Saved to [CapEx_Stress.xlsx](file:///Users/alice/Workspace/Office%20Test/CapEx_Stress.xlsx).*\n\n"
+            "```bash\n"
+            "echo \\$HOME /Users/alice/keep_in_code_block\n"
+            "```\n"
+        )
+        meta = exporter_core.ExportMeta(
+            project_name="Stress Test",
+            conversation_title="Mexico CapEx Model",
+            filename="20261211_102251_build-capex-stress-xlsx-in-my-project-work_last_qa.pdf",
+            exported_at="2026-12-11 10:22",
+        )
+
+        # 1. HTML / PDF rendering
+        rendered_html = exporter_core.render_styled_html(md, "CapEx Export", meta=meta)
+        self.assertIn("(In USD $1,000&#x27;s)", rendered_html)
+        self.assertIn("<td>($3,225)</td>", rendered_html)
+        self.assertNotIn(r"\$3,225", rendered_html)
+        self.assertNotIn(r"\$1,000", rendered_html)
+        self.assertIn("<em>Saved to CapEx_Stress.xlsx.</em>", rendered_html)
+        self.assertNotIn("file://", rendered_html)
+        self.assertIn("Bare prose path: ~/Workspace/CapEx_Stress.xlsx", rendered_html)
+        self.assertIn('href="https://example.com/Users/guide"', rendered_html)
+        self.assertIn("<code>/Users/alice/raw_code.py</code>", rendered_html)
+        self.assertIn("/Users/alice/keep_in_code_block", rendered_html)
+        self.assertLessEqual(
+            len(exporter_core._format_footer_filename(meta.filename)),
+            38,
+        )
+        self.assertIn("max-width: 68mm;", rendered_html)
+
+        # 2. DOCX rendering
+        docx_path = self.out_dir / "sanitized.docx"
+        exporter_core.export_docx(md, docx_path, meta=meta)
+        doc = Document(str(docx_path))
+        full_docx_text = "\n".join(p.text for p in doc.paragraphs)
+        table_docx_text = "\n".join(
+            cell.text for tbl in doc.tables for row in tbl.rows for cell in row.cells
+        )
+        self.assertIn("($3,225)", table_docx_text)
+        self.assertNotIn(r"\$", table_docx_text)
+        self.assertNotIn(r"\$2,000", full_docx_text)
+        self.assertNotIn(r"\$1,000", full_docx_text)
+        self.assertIn(r"echo \$HOME /Users/alice/keep_in_code_block", full_docx_text)
+        self.assertIn("Saved to CapEx_Stress.xlsx.", full_docx_text)
+        self.assertNotIn("file://", full_docx_text)
+        self.assertIn("~/Workspace/CapEx_Stress.xlsx", full_docx_text)
+
+        # 3. XLSX rendering
+        xlsx_path = self.out_dir / "sanitized.xlsx"
+        exporter_core.export_xlsx(md, xlsx_path, meta=meta)
+        wb = openpyxl.load_workbook(str(xlsx_path))
+        kpi_ws = wb[wb.sheetnames[0]]
+        self.assertEqual(kpi_ws["B2"].value, "($3,225)")
+        sum_vals = "\n".join(
+            str(wb["Summary"].cell(row=r, column=2).value or "")
+            for r in range(1, wb["Summary"].max_row + 1)
+        )
+        self.assertIn("Saved to CapEx_Stress.xlsx.", sum_vals)
+        self.assertNotIn("file://", sum_vals)
+
+        # 4. Markdown export
+        md_path = self.out_dir / "sanitized.md"
+        exporter_core.export_markdown(md, md_path, meta=meta)
+        exported_md = md_path.read_text(encoding="utf-8")
+        self.assertIn("($3,225)", exported_md)
+        self.assertNotIn(r"\$3,225", exported_md)
+        self.assertIn("*Saved to CapEx_Stress.xlsx.*", exported_md)
+        self.assertNotIn("file://", exported_md)
+        self.assertIn("/Users/alice/keep_in_code_block", exported_md)
+
 
 if __name__ == "__main__":
     unittest.main()

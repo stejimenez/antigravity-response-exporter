@@ -55,12 +55,23 @@ _TAG_STRIP_RE = re.compile(
 _NUMERIC_RE = re.compile(r"^-?\d+(?:\.\d+)?%?$")
 _INVALID_SHEET_RE = re.compile(r"[:\\/?*\[\]]")
 _INLINE_TOKEN_RE = re.compile(
-    r"(`[^`]+`|\*\*[^*]+\*\*|__[^_]+__|\*[^*\n]+\*|(?<!\w)_[^_\n]+_(?!\w)|\[[^\]]+\]\([^)]+\))"
+    r"(`[^`]+`|\[[^\]]+\]\((?:[^()\s]|\([^()\s]*\))+\)|\*\*(?!\s).+?(?<!\s)\*\*|__(?!\s).+?(?<!\s)__|\*[^*\n]+\*|(?<!\w)_[^_\n]+_(?!\w))"
 )
+_LINK_TOKEN_RE = re.compile(r"^\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)$")
+_INLINE_LINK_SCAN_RE = re.compile(r"\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)")
+_MD_BACKSLASH_ESCAPE_RE = re.compile(r"\\([\\`*_{}\[\]()#+\-.!$%|~<>])")
+_BARE_FILE_HOME_URI_RE = re.compile(
+    r"\bfile://(?:/(?:Users|home)/[A-Za-z0-9._-]+/|/[A-Za-z]:/Users/[A-Za-z0-9._-]+/)",
+    re.IGNORECASE,
+)
+_BARE_HOME_PATH_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_.\-~])/(?:Users|home)/[A-Za-z0-9._-]+/|(?<![A-Za-z0-9_])(?:[A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\))"
+)
+_EXTERNAL_URL_PREFIXES = ("http://", "https://", "mailto:")
 _RECENT_EXPORTS: set[Path] = set()
 _MAX_RETAINED_JOBS = 25
 MAX_EXPORT_FILENAME_LEN = 55
-MAX_FOOTER_FILENAME_LEN = 42
+MAX_FOOTER_FILENAME_LEN = 38
 
 
 @dataclass
@@ -826,13 +837,89 @@ def parse_markdown_blocks(md: str) -> list[dict[str, object]]:
     return blocks
 
 
+def _is_external_export_url(url: str) -> bool:
+    return (url or "").strip().lower().startswith(_EXTERNAL_URL_PREFIXES)
+
+
+def _scrub_local_home_paths(text: str) -> str:
+    """Redact local user home directory prefixes in non-code prose to ~/ while leaving URLs untouched."""
+    if not text:
+        return text
+    out = _BARE_FILE_HOME_URI_RE.sub("~/", text)
+    out = re.sub(r"\bfile:///", "/", out, flags=re.IGNORECASE)
+    return _BARE_HOME_PATH_RE.sub("~/", out)
+
+
+def _sanitize_prose_segment(text: str) -> str:
+    """Unescape CommonMark backslash escapes (such as '\\$') and scrub local home prefixes in prose."""
+    if not text:
+        return text
+    unescaped = _MD_BACKSLASH_ESCAPE_RE.sub(r"\1", text)
+    return _scrub_local_home_paths(unescaped)
+
+
+def _sanitize_markdown_document(md: str) -> str:
+    """Clean KaTeX '\\$' escapes, local file:///conversation:// links, and bare home paths outside code blocks."""
+    out_lines: list[str] = []
+    in_fence = False
+    for line in md.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            out_lines.append(line)
+            continue
+        if in_fence:
+            out_lines.append(line)
+            continue
+        segments = re.split(r"(`[^`]+`)", line)
+        cleaned_Parts: list[str] = []
+        for seg in segments:
+            if seg.startswith("`") and seg.endswith("`") and len(seg) >= 2:
+                cleaned_Parts.append(seg)
+                continue
+
+            def _replace_md_link(m: re.Match[str]) -> str:
+                lbl, url = m.group(1), m.group(2).strip()
+                clean_lbl = _scrub_local_home_paths(lbl.replace(r"\$", "$"))
+                if _is_external_export_url(url):
+                    return f"[{clean_lbl}]({url})"
+                return clean_lbl
+
+            s = _INLINE_LINK_SCAN_RE.sub(_replace_md_link, seg)
+            s = _scrub_local_home_paths(s.replace(r"\$", "$"))
+            cleaned_Parts.append(s)
+        out_lines.append("".join(cleaned_Parts))
+    return "\n".join(out_lines)
+
+
 def _strip_inline_md(text: str) -> str:
-    text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1 (\2)", text)
-    text = re.sub(r"`([^`]+)`", r"\1", text)
-    text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
-    text = re.sub(r"__([^_]+)__", r"\1", text)
-    text = re.sub(r"\*([^*\n]+)\*", r"\1", text)
-    return text.strip()
+    parts: list[str] = []
+    pos = 0
+    for m in _INLINE_TOKEN_RE.finditer(text):
+        if m.start() > pos:
+            parts.append(_sanitize_prose_segment(text[pos : m.start()]))
+        tok = m.group(0)
+        if tok.startswith("`") and tok.endswith("`"):
+            parts.append(tok[1:-1])
+        elif (tok.startswith("**") and tok.endswith("**")) or (tok.startswith("__") and tok.endswith("__")):
+            parts.append(_strip_inline_md(tok[2:-2]))
+        elif (tok.startswith("*") and tok.endswith("*")) or (tok.startswith("_") and tok.endswith("_")):
+            parts.append(_strip_inline_md(tok[1:-1]))
+        elif tok.startswith("["):
+            lm = _LINK_TOKEN_RE.match(tok)
+            if lm:
+                label, url = lm.group(1), lm.group(2).strip()
+                clean_label = _strip_inline_md(label)
+                if _is_external_export_url(url):
+                    parts.append(f"{clean_label} ({url})")
+                else:
+                    parts.append(clean_label)
+            else:
+                parts.append(_sanitize_prose_segment(tok))
+        pos = m.end()
+    if pos < len(text):
+        parts.append(_sanitize_prose_segment(text[pos:]))
+    return "".join(parts).strip()
 
 
 def _inline_md_to_html(text: str) -> str:
@@ -840,25 +927,27 @@ def _inline_md_to_html(text: str) -> str:
     pos = 0
     for m in _INLINE_TOKEN_RE.finditer(text):
         if m.start() > pos:
-            parts.append(html_lib.escape(text[pos : m.start()]))
+            parts.append(html_lib.escape(_sanitize_prose_segment(text[pos : m.start()])))
         tok = m.group(0)
         if tok.startswith("`") and tok.endswith("`"):
             parts.append(f"<code>{html_lib.escape(tok[1:-1])}</code>")
         elif (tok.startswith("**") and tok.endswith("**")) or (tok.startswith("__") and tok.endswith("__")):
-            parts.append(f"<strong>{html_lib.escape(tok[2:-2])}</strong>")
+            parts.append(f"<strong>{_inline_md_to_html(tok[2:-2])}</strong>")
         elif (tok.startswith("*") and tok.endswith("*")) or (tok.startswith("_") and tok.endswith("_")):
-            parts.append(f"<em>{html_lib.escape(tok[1:-1])}</em>")
+            parts.append(f"<em>{_inline_md_to_html(tok[1:-1])}</em>")
         elif tok.startswith("["):
-            lm = re.match(r"^\[([^\]]+)\]\(([^)]+)\)$", tok)
+            lm = _LINK_TOKEN_RE.match(tok)
             if lm:
-                label, url = lm.group(1), lm.group(2)
-                safe_url = url if url.startswith(("http://", "https://", "mailto:")) else "#"
-                parts.append(f'<a href="{html_lib.escape(safe_url)}">{html_lib.escape(label)}</a>')
+                label, url = lm.group(1), lm.group(2).strip()
+                if _is_external_export_url(url):
+                    parts.append(f'<a href="{html_lib.escape(url)}">{_inline_md_to_html(label)}</a>')
+                else:
+                    parts.append(_inline_md_to_html(label))
             else:
-                parts.append(html_lib.escape(tok))
+                parts.append(html_lib.escape(_sanitize_prose_segment(tok)))
         pos = m.end()
     if pos < len(text):
-        parts.append(html_lib.escape(text[pos:]))
+        parts.append(html_lib.escape(_sanitize_prose_segment(text[pos:])))
     return "".join(parts)
 
 
@@ -866,33 +955,55 @@ def _inline_md_to_html(text: str) -> str:
 # Exporters: DOCX, XLSX, HTML -> PDF / PNG
 # ---------------------------------------------------------------------------
 
-def _add_inline_runs(paragraph, text: str) -> None:
+def _add_inline_runs(paragraph, text: str, *, bold: bool = False, italic: bool = False) -> None:
     pos = 0
     for m in _INLINE_TOKEN_RE.finditer(text):
         if m.start() > pos:
-            paragraph.add_run(text[pos : m.start()])
+            r_txt = paragraph.add_run(_sanitize_prose_segment(text[pos : m.start()]))
+            if bold:
+                r_txt.bold = True
+            if italic:
+                r_txt.italic = True
         tok = m.group(0)
         if tok.startswith("`") and tok.endswith("`"):
             run = paragraph.add_run(tok[1:-1])
             run.font.name = "Menlo"
             run.font.size = Pt(9.5)
             run.font.color.rgb = RGBColor(0x1E, 0x3A, 0x5F)
+            if bold:
+                run.bold = True
+            if italic:
+                run.italic = True
         elif (tok.startswith("**") and tok.endswith("**")) or (tok.startswith("__") and tok.endswith("__")):
-            run = paragraph.add_run(tok[2:-2])
-            run.bold = True
+            _add_inline_runs(paragraph, tok[2:-2], bold=True, italic=italic)
         elif (tok.startswith("*") and tok.endswith("*")) or (tok.startswith("_") and tok.endswith("_")):
-            run = paragraph.add_run(tok[1:-1])
-            run.italic = True
+            _add_inline_runs(paragraph, tok[1:-1], bold=bold, italic=True)
         elif tok.startswith("["):
-            lm = re.match(r"^\[([^\]]+)\]\(([^)]+)\)$", tok)
+            lm = _LINK_TOKEN_RE.match(tok)
             if lm:
-                run = paragraph.add_run(f"{lm.group(1)} ({lm.group(2)})")
-                run.font.color.rgb = RGBColor(0x1D, 0x4E, 0xD8)
+                label, url = lm.group(1), lm.group(2).strip()
+                if _is_external_export_url(url):
+                    run = paragraph.add_run(f"{_strip_inline_md(label)} ({url})")
+                    run.font.color.rgb = RGBColor(0x1D, 0x4E, 0xD8)
+                    if bold:
+                        run.bold = True
+                    if italic:
+                        run.italic = True
+                else:
+                    _add_inline_runs(paragraph, label, bold=bold, italic=italic)
             else:
-                paragraph.add_run(tok)
+                r_raw = paragraph.add_run(_sanitize_prose_segment(tok))
+                if bold:
+                    r_raw.bold = True
+                if italic:
+                    r_raw.italic = True
         pos = m.end()
     if pos < len(text):
-        paragraph.add_run(text[pos:])
+        r_tail = paragraph.add_run(_sanitize_prose_segment(text[pos:]))
+        if bold:
+            r_tail.bold = True
+        if italic:
+            r_tail.italic = True
 
 
 def _set_cell_shading(cell, fill_hex: str) -> None:
@@ -1306,6 +1417,8 @@ def render_styled_html(md: str, title: str, meta: ExportMeta | None = None) -> s
       margin-bottom: 6pt;
       vertical-align: bottom;
       white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }}
     @top-right {{
       content: "";
@@ -1323,6 +1436,9 @@ def render_styled_html(md: str, title: str, meta: ExportMeta | None = None) -> s
       margin-top: 6pt;
       vertical-align: top;
       white-space: nowrap;
+      max-width: 68mm;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }}
     @bottom-center {{
       content: "{ts_css}";
@@ -1553,7 +1669,7 @@ def export_json(
 
 def export_markdown(md: str, dest: Path, meta: ExportMeta | None = None) -> Path:
     """Export scoped Markdown with optional inline header and footer matching Google Docs."""
-    content = md.strip()
+    content = _sanitize_markdown_document(md).strip()
     if meta is not None:
         header_line = _format_header_text(meta)
         footer_line = f"{meta.filename or dest.name} | {meta.exported_at}"
@@ -1607,11 +1723,12 @@ def stage_cloud_export(
     staged_files: list[dict[str, str]] = []
     if target == "gdocs":
         md_file = job_dir / f"{slug}.md"
-        doc_md = md
+        clean_md = _sanitize_markdown_document(md).strip()
+        doc_md = clean_md
         if meta is not None:
             header_line = _format_header_text(meta)
             footer_line = f"{meta.filename} | {meta.exported_at}"
-            doc_md = f"{header_line}\n\n---\n\n{md.strip()}\n\n---\n\n{footer_line}\n"
+            doc_md = f"{header_line}\n\n---\n\n{clean_md}\n\n---\n\n{footer_line}\n"
         md_file.write_text(doc_md, encoding="utf-8")
         staged_files.append({"name": "Document", "path": str(md_file)})
     elif target == "gsheets":
