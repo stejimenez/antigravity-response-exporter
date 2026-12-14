@@ -4,6 +4,17 @@ All notable changes to **Antigravity Response Exporter** are documented in this 
 
 This project adheres to [Semantic Versioning](https://semver.org/). Versions `0.x.y` denote beta software.
 
+## [0.2.1] - 2026-12-13 (Beta)
+
+### Fixed
+- Unescaped CommonMark backslash-escaped punctuation (such as `\$`, `\_`, `\*`), scrubbed local `file://` paths from exported prose, and guarded PDF footers against overlap (tightened middle-truncation to 38 characters).
+- Preserved artifact review comments alongside `<USER_REQUEST>` prompts while scrubbing full `file://` URIs to `Artifact: <filename>`.
+- Captured `ask_question` tool prompts and user answers as proper Q&A turns during transcript parsing.
+- Replaced generic `Overview`, `Answer`, and `Question` Excel and Google Sheets tab names with `Table N`.
+
+### Changed
+- Disabled the Google Docs and Google Sheets buttons when Export Response is opened outside a conversation side pane (where host messaging is unavailable), with an inline hint directing users to the conversation side pane (`+` menu) while keeping all local formats active.
+
 ## [0.2.0] - 2026-12-07 (Beta)
 
 ### Added

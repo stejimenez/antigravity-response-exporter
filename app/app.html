@@ -135,6 +135,15 @@
   .ic-md { background: #334155; }
   .fmt-meta { display: flex; flex-direction: column; line-height: 1.25; }
   .fmt-sub { font-size: 10.5px; font-weight: 500; color: var(--color-text-secondary, #64748b); }
+  .cloud-hint {
+    font-size: 11.5px;
+    color: var(--color-text-secondary, #64748b);
+    background: var(--color-background-primary, #ffffff);
+    border: 1px dashed var(--color-border-primary, #cbd5e1);
+    border-radius: 6px;
+    padding: 7px 9px;
+  }
+  .cloud-hint[hidden] { display: none; }
   .row { display: flex; gap: 6px; align-items: center; }
   .row input[type="text"] { flex: 1; }
   button.small {
@@ -238,11 +247,11 @@
     <section class="card">
       <div class="card-title">2. Click Format to Export</div>
       <div class="fmt-grid">
-        <button type="button" class="fmt-btn" data-format="gdocs" data-kind="cloud">
+        <button type="button" class="fmt-btn" data-format="gdocs" data-kind="cloud" data-sub="Background upload">
           <span class="fmt-icon ic-gdocs">DOC</span>
           <span class="fmt-meta"><span>Google Docs</span><span class="fmt-sub">Background upload</span></span>
         </button>
-        <button type="button" class="fmt-btn" data-format="gsheets" data-kind="cloud">
+        <button type="button" class="fmt-btn" data-format="gsheets" data-kind="cloud" data-sub="Multi-tab tables">
           <span class="fmt-icon ic-gsheets">SHT</span>
           <span class="fmt-meta"><span>Google Sheets</span><span class="fmt-sub">Multi-tab tables</span></span>
         </button>
@@ -271,6 +280,9 @@
           <span class="fmt-meta"><span>Markdown (.md)</span><span class="fmt-sub">Local · 0 tokens</span></span>
         </button>
       </div>
+      <div id="cloud-hint" class="cloud-hint" hidden>
+        Google Docs and Google Sheets require opening Export Response from a conversation side pane (+ menu). All local formats work here.
+      </div>
     </section>
 
     <section class="card">
@@ -295,7 +307,7 @@
 
   const PROTOCOL_VERSION = "2026-01-26";
   const RAW_VERSION = "{{VERSION}}";
-  const APP_VERSION = RAW_VERSION.indexOf("VERSION") === -1 ? RAW_VERSION : "0.2.0";
+  const APP_VERSION = RAW_VERSION.indexOf("VERSION") === -1 ? RAW_VERSION : "0.2.1";
 
   class MiniMcpApp {
     constructor(appInfo) {
@@ -416,9 +428,35 @@
     }
   }
 
+  function hasCloudCapability() {
+    const caps = app.getHostCapabilities();
+    return Boolean(caps && caps.message);
+  }
+
+  function syncCloudAvailability() {
+    const canCloud = hasCloudCapability();
+    const hint = $("cloud-hint");
+    if (hint) hint.hidden = canCloud;
+    for (const btn of document.querySelectorAll('.fmt-btn[data-kind="cloud"]')) {
+      btn.disabled = !canCloud;
+      const sub = btn.querySelector(".fmt-sub");
+      if (sub) {
+        sub.textContent = canCloud ? (btn.dataset.sub || "") : "Open in side pane (+)";
+      }
+      btn.title = canCloud
+        ? ""
+        : "Open Export Response from a conversation side pane (+ menu) to upload to Google Docs or Google Sheets.";
+    }
+  }
+
   function setBusy(busy) {
+    const canCloud = hasCloudCapability();
     for (const btn of document.querySelectorAll(".fmt-btn")) {
-      btn.disabled = busy;
+      if (btn.dataset.kind === "cloud" && !canCloud) {
+        btn.disabled = true;
+      } else {
+        btn.disabled = busy;
+      }
     }
   }
 
@@ -688,6 +726,7 @@
 
   app.connect().then(() => {
     applyHostContext(app.getHostContext());
+    syncCloudAvailability();
     setTimeout(() => {
       if (!hasInitialState) refreshState();
     }, 250);

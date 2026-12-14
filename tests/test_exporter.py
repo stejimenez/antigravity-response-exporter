@@ -788,6 +788,158 @@ class TestResponseExporter(unittest.TestCase):
         self.assertNotIn("file://", exported_md)
         self.assertIn("/Users/alice/keep_in_code_block", exported_md)
 
+    def test_ask_question_and_artifact_approval_turns_and_tables(self) -> None:
+        conv_id = "conv-interactive-plan"
+        logs_dir = self.brain_dir / conv_id / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True)
+        rows = [
+            {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-13T16:40:00Z",
+                "content": "<USER_REQUEST>\n/plan Build replenishment pallet\n</USER_REQUEST>",
+            },
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-13T16:45:00Z",
+                "content": (
+                    "### Eligibility Audit\n\n"
+                    "| SKU | Stock |\n"
+                    "|---|---|\n"
+                    "| SKU-1 | 10 |\n"
+                ),
+                "tool_calls": [
+                    {"name": "update_focus", "args": {"focus": "Waiting"}},
+                    {
+                        "name": "ask_question",
+                        "args": {
+                            "questions": json.dumps(
+                                [{"question": "Which SKUs should we include?", "options": ["All", "Top 5"]}]
+                            )
+                        },
+                    },
+                ],
+            },
+            {
+                "step_index": 2,
+                "type": "GENERIC",
+                "created_at": "2026-12-13T16:45:01Z",
+                "content": "OK",
+            },
+            {
+                "step_index": 3,
+                "type": "GENERIC",
+                "created_at": "2026-12-13T16:46:00Z",
+                "content": (
+                    "Created At: 2026-12-13T16:45:00-05:00\n"
+                    "Completed At: 2026-12-13T16:46:00-05:00\n"
+                    "Duration: 1m0s\n"
+                    "A1: Include all clean SKUs."
+                ),
+            },
+            {
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-13T16:48:00Z",
+                "content": (
+                    "Here are the flagged items:\n\n"
+                    "| SKU | Issue |\n"
+                    "|---|---|\n"
+                    "| SKU-2 | EAN mismatch |\n"
+                ),
+                "tool_calls": [
+                    {
+                        "name": "ask_question",
+                        "args": {
+                            "questions": [{"question": "Exclude flagged SKUs?", "options": ["Yes", "No"]}]
+                        },
+                    }
+                ],
+            },
+            {
+                "step_index": 5,
+                "type": "GENERIC",
+                "created_at": "2026-12-13T16:49:00Z",
+                "content": "Created At: 2026-12-13T16:48:00-05:00\nA1: Yes, exclude them.",
+            },
+            {
+                "step_index": 6,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-13T16:50:00Z",
+                "content": "Created implementation_plan.md for your review.",
+            },
+            {
+                "step_index": 7,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-13T16:55:00Z",
+                "content": (
+                    "Comments on artifact URI: file:///Users/alice/.gemini/antigravity/brain/abc/implementation_plan.md\n\n"
+                    "The user has approved this document.\n\n\n"
+                    "<USER_REQUEST>\n\n</USER_REQUEST>\n"
+                    "<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>"
+                ),
+            },
+            {
+                "step_index": 8,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-13T16:58:00Z",
+                "content": "Intermediate progress update.",
+                "tool_calls": [{"name": "update_steps"}],
+            },
+            {
+                "step_index": 9,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-13T17:00:00Z",
+                "content": "Final 1-pallet plan is ready and verified.",
+            },
+        ]
+        (logs_dir / "transcript_full.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in rows), encoding="utf-8"
+        )
+
+        with (
+            patch.object(exporter_core, "BRAIN_DIR", self.brain_dir),
+            patch.object(exporter_core, "CONFIG_PATH", self.config_path),
+            patch.object(exporter_core, "JOBS_DIR", self.jobs_dir),
+        ):
+            turns = exporter_core.parse_conversation_turns(conv_id)
+            self.assertEqual(len(turns), 4)
+            self.assertEqual(turns[0].question, "/plan Build replenishment pallet")
+            self.assertIn("Which SKUs should we include?", turns[0].answer)
+            self.assertEqual(turns[1].question, "Include all clean SKUs.")
+            self.assertIn("EAN mismatch", turns[1].answer)
+            self.assertEqual(turns[2].question, "Yes, exclude them.")
+            self.assertIn("implementation_plan.md", turns[2].answer)
+            self.assertEqual(
+                turns[3].question,
+                "Artifact: implementation_plan.md\n\nThe user has approved this document.",
+            )
+            self.assertNotIn("/Users/alice", turns[3].question)
+            self.assertEqual(turns[3].answer, "Final 1-pallet plan is ready and verified.")
+
+            res_xlsx = exporter_core.run_local_export(
+                conv_id, "full_conversation", "xlsx", output_dir=str(self.out_dir)
+            )
+            wb = openpyxl.load_workbook(res_xlsx["path"])
+            self.assertIn("Eligibility Audit", wb.sheetnames)
+            self.assertIn("Table 2", wb.sheetnames)
+            self.assertIn("Summary", wb.sheetnames)
+            self.assertIn("Export Info", wb.sheetnames)
+            self.assertEqual(wb["Eligibility Audit"]["A2"].value, "SKU-1")
+            self.assertEqual(wb["Table 2"]["B2"].value, "EAN mismatch")
+
+            slug, md_full, _ = exporter_core.build_scoped_markdown(conv_id, "full_conversation")
+            staged = exporter_core.stage_cloud_export("gsheets", md_full, slug)
+            tab_names = [f["name"] for f in staged["staged_files"]]
+            self.assertIn("Eligibility Audit", tab_names)
+            self.assertIn("Table 2", tab_names)
+            self.assertIn("Summary", tab_names)
+
+        html = server._load_app_html()
+        self.assertIn("syncCloudAvailability", html)
+        self.assertIn('id="cloud-hint"', html)
+
 
 if __name__ == "__main__":
     unittest.main()

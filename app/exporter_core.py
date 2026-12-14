@@ -52,6 +52,10 @@ _TAG_STRIP_RE = re.compile(
     r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>",
     re.DOTALL,
 )
+_ARTIFACT_URI_LINE_RE = re.compile(r"^Comments on artifact URI:\s*file://[^\n]+?/([^/\n]+)[ \t]*$", re.MULTILINE)
+_ASK_META_LINE_RE = re.compile(r"^(?:Created At|Completed At|Duration):\s*.*$", re.MULTILINE)
+_ASK_A1_RE = re.compile(r"(?m)^A1:\s*")
+_GENERIC_TABLE_HEADING_RE = re.compile(r"^(?:Overview|Answer|Question)(?:\s*\([^)]*\))?$", re.IGNORECASE)
 _NUMERIC_RE = re.compile(r"^-?\d+(?:\.\d+)?%?$")
 _INVALID_SHEET_RE = re.compile(r"[:\\/?*\[\]]")
 _INLINE_TOKEN_RE = re.compile(
@@ -268,8 +272,57 @@ def _clean_user_text(raw: str) -> str:
     if not raw:
         return ""
     m = _USER_REQ_RE.search(raw)
-    text = m.group(1) if m else _TAG_STRIP_RE.sub("", raw)
-    return text.strip()
+    req_text = m.group(1).strip() if m else ""
+    outside = _USER_REQ_RE.sub("", raw) if m else raw
+    outside = _TAG_STRIP_RE.sub("", outside)
+    outside = _ARTIFACT_URI_LINE_RE.sub(r"Artifact: \1", outside).strip()
+    if req_text and outside:
+        return f"{outside}\n\n{req_text}"
+    return req_text or outside
+
+
+def _format_ask_question_suffix(tool_calls: object, existing_content: str) -> str:
+    """Format ask_question tool prompts so interactive Q&A context is preserved in exports."""
+    if not isinstance(tool_calls, list):
+        return ""
+    questions: list[str] = []
+    for tc in tool_calls:
+        if not isinstance(tc, dict) or tc.get("name") != "ask_question":
+            continue
+        args = tc.get("args")
+        if not isinstance(args, dict):
+            continue
+        raw_qs = args.get("questions")
+        if isinstance(raw_qs, str):
+            try:
+                raw_qs = json.loads(raw_qs)
+            except json.JSONDecodeError:
+                raw_qs = []
+        if not isinstance(raw_qs, list):
+            continue
+        for item in raw_qs:
+            if isinstance(item, dict):
+                q_text = str(item.get("question") or "").strip()
+                if q_text and q_text not in existing_content:
+                    questions.append(q_text)
+    if not questions:
+        return ""
+    if len(questions) == 1:
+        return f"**Question:** {questions[0]}"
+    numbered = "\n".join(f"{idx}. {q}" for idx, q in enumerate(questions, start=1))
+    return f"**Questions:**\n{numbered}"
+
+
+def _extract_ask_question_answer(raw: str) -> str:
+    """Extract user reply text from an ask_question GENERIC tool result."""
+    if not raw or not _ASK_A1_RE.search(raw):
+        return ""
+    body = _ASK_META_LINE_RE.sub("", raw).strip()
+    if not body:
+        return ""
+    if re.search(r"(?m)^A2:\s*", body):
+        return body
+    return re.sub(r"^A1:\s*", "", body).strip()
 
 
 def _format_iso_short(ts: str) -> str:
@@ -305,6 +358,24 @@ def parse_conversation_turns(conv_id: str) -> list[QATurn]:
     cur_q_time = ""
     cur_a = ""
     cur_a_time = ""
+    awaiting_ask_answer = False
+
+    def _flush_turn() -> None:
+        nonlocal cur_q, cur_q_time, cur_a, cur_a_time
+        if cur_q is not None and cur_a:
+            turns.append(
+                QATurn(
+                    turn_index=len(turns) + 1,
+                    question=cur_q,
+                    answer=cur_a,
+                    question_time=cur_q_time,
+                    answer_time=cur_a_time,
+                )
+            )
+        cur_q = None
+        cur_q_time = ""
+        cur_a = ""
+        cur_a_time = ""
 
     try:
         with path.open("r", encoding="utf-8", errors="replace") as f:
@@ -318,43 +389,42 @@ def parse_conversation_turns(conv_id: str) -> list[QATurn]:
                     continue
                 step_type = obj.get("type")
                 if step_type == "USER_INPUT":
-                    if cur_q is not None and cur_a:
-                        turns.append(
-                            QATurn(
-                                turn_index=len(turns) + 1,
-                                question=cur_q,
-                                answer=cur_a,
-                                question_time=cur_q_time,
-                                answer_time=cur_a_time,
-                            )
-                        )
-                    cur_q = None
-                    cur_q_time = ""
-                    cur_a = ""
-                    cur_a_time = ""
+                    _flush_turn()
+                    awaiting_ask_answer = False
                     cleaned_q = _clean_user_text(str(obj.get("content") or ""))
                     if cleaned_q:
                         cur_q = cleaned_q
                         cur_q_time = _format_iso_short(str(obj.get("created_at") or ""))
                 elif step_type == "PLANNER_RESPONSE" and cur_q is not None:
                     content = str(obj.get("content") or "").strip()
-                    has_tools = bool(obj.get("tool_calls"))
-                    if content and (not has_tools or not cur_a):
-                        cur_a = content
-                        cur_a_time = _format_iso_short(str(obj.get("created_at") or ""))
+                    tool_calls = obj.get("tool_calls") or []
+                    has_tools = bool(tool_calls)
+                    has_ask = isinstance(tool_calls, list) and any(
+                        isinstance(tc, dict) and tc.get("name") == "ask_question" for tc in tool_calls
+                    )
+                    if has_ask:
+                        suffix = _format_ask_question_suffix(tool_calls, content)
+                        combined = "\n\n".join(part for part in (content, suffix) if part).strip()
+                        if combined:
+                            cur_a = combined
+                            cur_a_time = _format_iso_short(str(obj.get("created_at") or ""))
+                        awaiting_ask_answer = True
+                    else:
+                        awaiting_ask_answer = False
+                        if content and (not has_tools or not cur_a):
+                            cur_a = content
+                            cur_a_time = _format_iso_short(str(obj.get("created_at") or ""))
+                elif step_type == "GENERIC" and awaiting_ask_answer:
+                    user_reply = _extract_ask_question_answer(str(obj.get("content") or ""))
+                    if user_reply:
+                        _flush_turn()
+                        awaiting_ask_answer = False
+                        cur_q = user_reply
+                        cur_q_time = _format_iso_short(str(obj.get("created_at") or ""))
     except OSError:
         return []
 
-    if cur_q is not None and cur_a:
-        turns.append(
-            QATurn(
-                turn_index=len(turns) + 1,
-                question=cur_q,
-                answer=cur_a,
-                question_time=cur_q_time,
-                answer_time=cur_a_time,
-            )
-        )
+    _flush_turn()
     return turns
 
 
@@ -1331,7 +1401,8 @@ def export_xlsx(md: str, dest: Path, meta: ExportMeta | None = None) -> Path:
 
     first_sheet_used = False
     for idx, (heading, headers, rows) in enumerate(tables, start=1):
-        sheet_title = _unique_sheet_name(heading if heading != "Overview" else f"Table {idx}", used_names)
+        base_name = f"Table {idx}" if _GENERIC_TABLE_HEADING_RE.match(heading) else heading
+        sheet_title = _unique_sheet_name(base_name, used_names)
         ws = wb.active if not first_sheet_used else wb.create_sheet(title=sheet_title)
         ws.title = sheet_title
         first_sheet_used = True
@@ -1744,9 +1815,8 @@ def stage_cloud_export(
                 summary_rows.append((f"H{b['level']}", last_heading))
             elif btype == "table":
                 t_idx += 1
-                sheet_name = _unique_sheet_name(
-                    last_heading if last_heading != "Overview" else f"Table {t_idx}", used_names
-                )
+                base_name = f"Table {t_idx}" if _GENERIC_TABLE_HEADING_RE.match(last_heading) else last_heading
+                sheet_name = _unique_sheet_name(base_name, used_names)
                 csv_path = job_dir / f"sheet_{t_idx:02d}.csv"
                 with csv_path.open("w", encoding="utf-8", newline="") as f:
                     writer = csv.writer(f)

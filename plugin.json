@@ -1,7 +1,7 @@
 {
   "name": "response-exporter",
   "displayName": "Response Exporter",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Standalone Antigravity side-pane UI for 1-click export of conversations and Q&A turns to Google Docs, Google Sheets, Word (.docx), Excel (.xlsx), PDF, PNG, JSON (.json), and Markdown (.md).",
   "author": "Sterling Jimenez, Ph.D. <development@sterlingjimenez.com>",
   "logo": "assets/logo.svg",
