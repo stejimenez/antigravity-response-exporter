@@ -10,7 +10,8 @@
       ],
       "cwd": "${PLUGIN_ROOT}/app",
       "env": {
-        "PYTHONUNBUFFERED": "1"
+        "PYTHONUNBUFFERED": "1",
+        "RESPONSE_EXPORTER_REQUIRE_LOCK": "1"
       }
     }
   }

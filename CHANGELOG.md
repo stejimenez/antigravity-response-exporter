@@ -4,6 +4,28 @@ All notable changes to **Antigravity Response Exporter** are documented in this 
 
 This project adheres to [Semantic Versioning](https://semver.org/). Versions `0.x.y` denote beta software.
 
+## [0.3.0] - 2026-12-27 (Beta)
+
+### Security
+- Added `ToolAnnotations` and static plain-English descriptions on all 7 tools, plus startup `validate_tool_surface()` checks that reject invisible Unicode/bidi characters, overlong descriptions, prompt-injection patterns, and app-only tool visibility leaks.
+- Removed the `RESPONSE_EXPORTER_HTML` environment override so `app.html` loads strictly from the bundled UI file and re-verifies its pinned SHA-256 digest on every read.
+- Added anti-rug-pull cryptographic pinning (`--write-lock` / `--verify`): `install.sh` writes `0600` `integrity.lock.json` pinning `tool_manifest_sha256` and all 5 plugin files, and `mcp_config.json` sets `RESPONSE_EXPORTER_REQUIRE_LOCK=1` to fail closed on drift or missing lockfiles.
+- Added an ephemeral in-memory per-session `session_token` injected only into `app.html` and verified in constant time on side-effecting UI tools (`save_exporter_config`, `export_local`, `stage_cloud_export`, `open_local_file`), plus `0600` bounded local `audit.jsonl` logging attributing each call to OS user, UID, PID, and session ID.
+- Restricted `ANTIGRAVITY_LS_ADDRESS` strictly to validated local loopback `host:port` addresses before sending `x-antigravity-csrf-token`.
+- Hardened staged Google Docs/Sheets prompts with sanitized labels, `jobs/` path boundary verification, and literal-data framing; validated `status.json` payloads as JSON objects with `https://docs.google.com/` URLs in both `read_cloud_job()` and `app.html`.
+- Escaped `<` in PDF `@page` CSS strings, added a strict Content Security Policy to exported HTML, blocked `output_dir` inside the plugin or protected system directories, and restricted `open_local_file` to regular files with export extensions (`.docx`, `.xlsx`, `.pdf`, `.png`, `.json`, `.md`).
+- Pinned exact tested dependency versions in `requirements.txt` (`mcp==2.4.1`, `openpyxl==3.1.5`, `python-docx==1.2.0`, `Pillow==13.0.0`).
+
+### Fixed
+- Scrubbed local home directory paths in JSON (`.json`) exports to match all other formats.
+- Switched `config.json` and `audit.jsonl` trims to atomic `0600` temp-file writes (`os.replace`) to prevent corruption or races across concurrent windows.
+- Narrowed remaining broad exception handlers in `app/exporter_core.py`.
+
+### Changed
+- Cached parsed conversation turns in memory by `(path, mtime_ns, size)` (bounded to 150 entries) to speed up panel opens and refreshes.
+- Deduplicated Excel/Google Sheets sheet assembly, Markdown/Google Docs header formatting, and UI tool auth/audit/error handling, and removed the unused `list_conversations()` wrapper.
+- Expanded `tests/test_exporter.py` to 28 zero-network unit tests covering all security controls, caching, atomic writes, and mocked PDF/PNG export paths.
+
 ## [0.2.1] - 2026-12-13 (Beta)
 
 ### Fixed

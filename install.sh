@@ -57,19 +57,21 @@ if [ "$SKIP_PIP" = false ]; then
   "$TARGET_DIR/.venv/bin/pip" install --quiet -r "$SCRIPT_DIR/requirements.txt"
 fi
 
-# Byte-compile and self-check
-echo "==> Byte-compiling and running self-check..."
+# Byte-compile, write approved integrity lockfile, and run self-check
+echo "==> Byte-compiling, pinning integrity lockfile, and running self-check..."
 "$TARGET_DIR/.venv/bin/python" -m py_compile \
   "$TARGET_DIR/app/exporter_core.py" \
   "$TARGET_DIR/app/server.py"
 
+"$TARGET_DIR/.venv/bin/python" "$TARGET_DIR/app/server.py" --write-lock
+RESPONSE_EXPORTER_REQUIRE_LOCK=1 "$TARGET_DIR/.venv/bin/python" "$TARGET_DIR/app/server.py" --verify
+
 "$TARGET_DIR/.venv/bin/python" - "$TARGET_DIR/app" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
-import exporter_core
 import server
 
-mcp = server.build_server()
+mcp = server.build_server(verify_lock=True, require_lock=True)
 html = server._load_app_html()
 assert "MiniMcpApp" in html, "UI asset missing MiniMcpApp bridge"
 print(f"Self-check OK: {mcp.name} v{server.VERSION}")

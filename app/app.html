@@ -307,7 +307,20 @@
 
   const PROTOCOL_VERSION = "2026-01-26";
   const RAW_VERSION = "{{VERSION}}";
-  const APP_VERSION = RAW_VERSION.indexOf("VERSION") === -1 ? RAW_VERSION : "0.2.1";
+  const APP_VERSION = RAW_VERSION.indexOf("VERSION") === -1 ? RAW_VERSION : "0.3.0";
+  const RAW_SESSION_TOKEN = "{{SESSION_TOKEN}}";
+  const SESSION_TOKEN = RAW_SESSION_TOKEN.indexOf("SESSION_TOKEN") === -1 ? RAW_SESSION_TOKEN : "";
+
+  function assertToolOk(res, fallback) {
+    if (res && res.isError) {
+      const msg =
+        (res.structuredContent && res.structuredContent.error) ||
+        (res.content && res.content[0] && res.content[0].text) ||
+        fallback;
+      throw new Error(msg);
+    }
+    return (res && res.structuredContent) || {};
+  }
 
   class MiniMcpApp {
     constructor(appInfo) {
@@ -565,10 +578,12 @@
         arguments: {
           output_dir: $("output-dir").value.trim(),
           include_timestamps: $("chk-timestamps").checked,
+          session_token: SESSION_TOKEN,
         },
       });
-      if (res && res.structuredContent && res.structuredContent.config) {
-        $("output-dir").value = res.structuredContent.config.output_dir || "";
+      const out = assertToolOk(res, "Could not save settings.");
+      if (out.config) {
+        $("output-dir").value = out.config.output_dir || "";
       }
       if (!silent) showBanner("success", "Export settings saved.");
     } catch (err) {
@@ -593,6 +608,10 @@
         if (st.status === "done" && st.url) {
           clearInterval(pollTimer);
           pollTimer = null;
+          if (typeof st.url !== "string" || !st.url.startsWith("https://docs.google.com/")) {
+            showBanner("error", `${label} export returned an invalid URL.`);
+            return;
+          }
           showBanner("success", `${label} created!`, st.url, [
             {
               label: `Open ${label}`,
@@ -637,10 +656,11 @@
             include_timestamps: $("chk-timestamps").checked,
             project_name: projectName,
             conversation_title: conversationTitle,
+            session_token: SESSION_TOKEN,
           },
         });
-        const out = (res && res.structuredContent) || {};
-        if (!out.ok) throw new Error("Export did not complete.");
+        const out = assertToolOk(res, "Export did not complete.");
+        if (!out.ok) throw new Error(out.error || "Export did not complete.");
         const kb = Math.max(1, Math.round((out.size_bytes || 0) / 1024));
         showBanner("success", `Saved ${out.filename} (${kb} KB)`, "", [
           {
@@ -648,7 +668,11 @@
             primary: true,
             onClick: () =>
               app
-                .callServerTool({ name: "open_local_file", arguments: { path: out.path, reveal: false } })
+                .callServerTool({
+                  name: "open_local_file",
+                  arguments: { path: out.path, reveal: false, session_token: SESSION_TOKEN },
+                })
+                .then((r) => assertToolOk(r, "Could not open file."))
                 .catch((err) => showBanner("error", "Could not open file: " + (err && err.message ? err.message : String(err)))),
           },
           {
@@ -656,7 +680,11 @@
             primary: false,
             onClick: () =>
               app
-                .callServerTool({ name: "open_local_file", arguments: { path: out.path, reveal: true } })
+                .callServerTool({
+                  name: "open_local_file",
+                  arguments: { path: out.path, reveal: true, session_token: SESSION_TOKEN },
+                })
+                .then((r) => assertToolOk(r, "Could not reveal file."))
                 .catch((err) => showBanner("error", "Could not reveal file: " + (err && err.message ? err.message : String(err)))),
           },
         ]);
@@ -681,9 +709,10 @@
             include_timestamps: $("chk-timestamps").checked,
             project_name: projectName,
             conversation_title: conversationTitle,
+            session_token: SESSION_TOKEN,
           },
         });
-        const staged = (stageRes && stageRes.structuredContent) || {};
+        const staged = assertToolOk(stageRes, "Staging failed.");
         if (!staged.prompt || !staged.job_id) throw new Error("Staging failed.");
         await app.sendMessage({
           role: "user",

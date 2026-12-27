@@ -1,6 +1,6 @@
 # Antigravity Response Exporter
 
-> **Status:** Beta (`v0.2.1`, [Semantic Versioning](https://semver.org/))  
+> **Status:** Beta (`v0.3.0`, [Semantic Versioning](https://semver.org/))  
 > **License:** [MIT](LICENSE)
 
 Standalone Google Antigravity MCP App plugin that adds a 1-click **Export Response** panel to the Antigravity side pane (`+` menu) and left sidebar. Export clean conversation turns to Word (`.docx`), Excel (`.xlsx`), PDF (`.pdf`), 2x Retina PNG (`.png`), JSON (`.json`), Markdown (`.md`), Google Docs, and Google Sheets without spending LLM tokens on local formats.
@@ -20,6 +20,12 @@ Standalone Google Antigravity MCP App plugin that adds a 1-click **Export Respon
   - **JSON (`.json`):** Structured `metadata` (`project`, `conversation_id`, `conversation_title`, `scope`, `filename`, `exported_at`) and `turns` array.
 - **Smart Multi-Sheet Spreadsheets:** Each Markdown table becomes its own formatted worksheet (with formula-injection protection, freeze panes, and auto-filters), followed by a `Summary` sheet for prose/Q&A and an `Export Info` sheet placed last.
 - **Configurable Local Destination:** Save exports to any local or cloud-synced folder (such as Dropbox or `~/Downloads/Antigravity Exports`), stored in `0600` `config.json` inside the installed plugin directory.
+
+## Security Controls
+
+- **Tool Poisoning & Prompt Injection Defense:** Only `open_response_exporter` (read-only) is exposed to the model; the other 6 tools are restricted to `visibility: ["app"]` with explicit `ToolAnnotations` and static plain-English descriptions. Startup validation rejects invisible Unicode/bidi characters, overlong descriptions, and prompt-injection patterns. The bundled `app.html` UI cannot be overridden via environment variables, and staged Google Docs/Sheets prompts sanitize tab/title labels, verify `jobs/` path boundaries, and mark staged files as literal data.
+- **Anti-Rug-Pull Integrity & Dependency Pinning:** `requirements.txt` pins exact package versions (`==`). `install.sh` generates a `0600` `integrity.lock.json` pinning the canonical SHA-256 fingerprint of `tools/list` (instructions, tool descriptions, annotations, schemas, and visibility metadata) and all 5 plugin files (`app/server.py`, `app/exporter_core.py`, `app/app.html`, `plugin.json`, `mcp_config.json`). Installed launches set `RESPONSE_EXPORTER_REQUIRE_LOCK=1` and refuse to start if any tool definition or file drifts without explicit re-approval via `./install.sh --upgrade`. `app.html` is also re-hashed on every UI read.
+- **Zero Shared Keys & Human-Actor Attribution:** The plugin stores zero API keys, OAuth tokens, or passwords on disk. `ANTIGRAVITY_LS_ADDRESS` is validated strictly as a local loopback `host:port` before sending ephemeral session CSRF headers. Side-effecting UI tools require an ephemeral per-process `session_token` injected only into the sandboxed UI iframe (never persisted to disk), block export writes into the plugin or protected system directories, and append every call to a `0600` local `audit.jsonl` recording UTC timestamp, OS user, UID, PID, session ID, tool, verification source, and status.
 
 ## Requirements
 

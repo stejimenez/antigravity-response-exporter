@@ -9,10 +9,13 @@ JSON, Markdown, and staged Markdown/CSV payloads for Google Docs / Google Sheets
 
 from __future__ import annotations
 
+import contextlib
 import csv
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
+import getpass
 import html as html_lib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -20,6 +23,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import urllib.error
 import urllib.parse
@@ -38,6 +42,7 @@ from PIL import Image, ImageChops
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = PLUGIN_ROOT / "config.json"
+AUDIT_LOG_PATH = PLUGIN_ROOT / "audit.jsonl"
 JOBS_DIR = PLUGIN_ROOT / "jobs"
 BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
 SUMMARIES_DB = Path.home() / ".gemini" / "antigravity" / "conversation_summaries.db"
@@ -46,6 +51,16 @@ DEFAULT_OUTPUT_DIR = Path.home() / "Downloads" / "Antigravity Exports"
 CHROME_BIN = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 NO_PROJECT_ID = "outside-of-project"
 NO_PROJECT_NAME = "No Project"
+_FORBIDDEN_WRITE_ROOTS = (
+    Path("/System"),
+    Path("/usr"),
+    Path("/bin"),
+    Path("/sbin"),
+    Path("/etc"),
+    Path("/private/etc"),
+)
+_MAX_AUDIT_LINES = 500
+_MAX_AUDIT_BYTES = 262144
 
 _USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 _TAG_STRIP_RE = re.compile(
@@ -73,6 +88,9 @@ _BARE_HOME_PATH_RE = re.compile(
 )
 _EXTERNAL_URL_PREFIXES = ("http://", "https://", "mailto:")
 _RECENT_EXPORTS: set[Path] = set()
+_ALLOWED_OPEN_EXTENSIONS: frozenset[str] = frozenset({".docx", ".xlsx", ".pdf", ".png", ".json", ".md"})
+_TURN_CACHE: dict[Path, tuple[int, int, list[QATurn]]] = {}
+_MAX_TURN_CACHE = 150
 _MAX_RETAINED_JOBS = 25
 MAX_EXPORT_FILENAME_LEN = 55
 MAX_FOOTER_FILENAME_LEN = 38
@@ -229,6 +247,87 @@ def _export_info_rows(meta: ExportMeta) -> list[tuple[str, str]]:
     return rows
 
 
+def _validate_output_dir(raw_dir: str) -> Path:
+    """Resolve and enforce write boundaries, blocking plugin and system directories."""
+    resolved = Path(raw_dir).expanduser().resolve()
+    plugin_root = PLUGIN_ROOT.resolve()
+    if resolved == plugin_root or resolved.is_relative_to(plugin_root):
+        raise ValueError("Export directory cannot be inside the plugin installation directory.")
+    for forbidden in _FORBIDDEN_WRITE_ROOTS:
+        try:
+            f_res = forbidden.resolve()
+        except OSError:
+            continue
+        if resolved == f_res or resolved.is_relative_to(f_res):
+            raise ValueError("Export directory cannot be inside a protected system directory.")
+    return resolved
+
+
+def _atomic_write_0600(path: Path, text: str) -> None:
+    """Write text atomically with 0600 permissions using a unique same-directory temp file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def _trim_audit_log() -> None:
+    try:
+        if AUDIT_LOG_PATH.stat().st_size <= _MAX_AUDIT_BYTES:
+            return
+        lines = AUDIT_LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()
+        kept = "\n".join(lines[-_MAX_AUDIT_LINES:]) + "\n"
+        _atomic_write_0600(AUDIT_LOG_PATH, kept)
+    except OSError as exc:
+        sys.stderr.write(f"response-exporter audit trim error: {exc}\n")
+
+
+def record_audit_event(
+    *,
+    tool: str,
+    status: str,
+    source: str,
+    session_id: str,
+    detail: dict[str, object] | None = None,
+) -> None:
+    """Append a 0600 local audit event attributing each tool call to the active OS user and session."""
+    try:
+        actor_user = getpass.getuser()
+    except (OSError, KeyError):
+        actor_user = str(os.getuid()) if hasattr(os, "getuid") else "unknown"
+    entry: dict[str, object] = {
+        "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "session_id": session_id,
+        "actor_user": actor_user,
+        "actor_uid": os.getuid() if hasattr(os, "getuid") else None,
+        "pid": os.getpid(),
+        "ppid": os.getppid(),
+        "tool": tool,
+        "source": source,
+        "status": status,
+    }
+    if detail:
+        entry["detail"] = detail
+    line = json.dumps(entry, ensure_ascii=True, separators=(",", ":")) + "\n"
+    try:
+        AUDIT_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(AUDIT_LOG_PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(line)
+        os.chmod(AUDIT_LOG_PATH, 0o600)
+        _trim_audit_log()
+    except OSError as exc:
+        sys.stderr.write(f"response-exporter audit write error: {exc}\n")
+
+
 def load_config() -> dict[str, object]:
     default = {
         "output_dir": str(DEFAULT_OUTPUT_DIR),
@@ -244,27 +343,25 @@ def load_config() -> dict[str, object]:
                 "output_dir": out if out else str(DEFAULT_OUTPUT_DIR),
                 "include_timestamps": bool(raw.get("include_timestamps", False)),
             }
-    except Exception:
-        pass
+    except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+        sys.stderr.write(f"response-exporter config load error: {exc}\n")
     return default
 
 
 def save_config(output_dir: str | None = None, include_timestamps: bool | None = None) -> dict[str, object]:
     cfg = load_config()
     if output_dir is not None:
-        cleaned = str(Path(output_dir).expanduser()) if output_dir.strip() else str(DEFAULT_OUTPUT_DIR)
+        raw_out = output_dir.strip()
+        if raw_out:
+            _validate_output_dir(raw_out)
+            cleaned = str(Path(raw_out).expanduser())
+        else:
+            cleaned = str(DEFAULT_OUTPUT_DIR)
         cfg["output_dir"] = cleaned
     if include_timestamps is not None:
         cfg["include_timestamps"] = bool(include_timestamps)
 
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(CONFIG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, indent=2)
-        os.chmod(CONFIG_PATH, 0o600)
-    except Exception:
-        raise
+    _atomic_write_0600(CONFIG_PATH, json.dumps(cfg, indent=2))
     return cfg
 
 
@@ -331,7 +428,7 @@ def _format_iso_short(ts: str) -> str:
     try:
         dt = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone()
         return dt.strftime("%Y-%m-%d %H:%M")
-    except Exception:
+    except (ValueError, TypeError):
         return ts[:16]
 
 
@@ -352,6 +449,13 @@ def parse_conversation_turns(conv_id: str) -> list[QATurn]:
     path = _transcript_path(conv_id)
     if path is None:
         return []
+    try:
+        st = path.stat()
+    except OSError:
+        return []
+    cached = _TURN_CACHE.get(path)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return list(cached[2])
 
     turns: list[QATurn] = []
     cur_q: str | None = None
@@ -425,7 +529,10 @@ def parse_conversation_turns(conv_id: str) -> list[QATurn]:
         return []
 
     _flush_turn()
-    return turns
+    if len(_TURN_CACHE) >= _MAX_TURN_CACHE:
+        _TURN_CACHE.pop(next(iter(_TURN_CACHE)))
+    _TURN_CACHE[path] = (st.st_mtime_ns, st.st_size, turns)
+    return list(turns)
 
 
 def _parse_iso_epoch(ts: str) -> float | None:
@@ -433,7 +540,7 @@ def _parse_iso_epoch(ts: str) -> float | None:
         return None
     try:
         return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
-    except Exception:
+    except (ValueError, TypeError):
         return None
 
 
@@ -445,7 +552,7 @@ def load_projects() -> dict[str, dict[str, object]]:
     for path in PROJECTS_DIR.glob("*.json"):
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, json.JSONDecodeError):
             continue
         if not isinstance(raw, dict):
             continue
@@ -483,9 +590,38 @@ def load_projects() -> dict[str, dict[str, object]]:
     return projects
 
 
+def _validate_loopback_address(raw_addr: str) -> str | None:
+    """Allow only local loopback host:port addresses so CSRF tokens never leave the machine."""
+    addr = (raw_addr or "").strip()
+    if not addr or any(ch in addr for ch in ("/", "?", "#", "@", "\\", " ", "\t", "\r", "\n")):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(f"http://{addr}")
+    except ValueError:
+        return None
+    if parsed.path or parsed.query or parsed.fragment or parsed.username or parsed.password:
+        return None
+    host = (parsed.hostname or "").strip().lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if not host or port is None or not (1 <= port <= 65535):
+        return None
+    if host == "localhost":
+        return f"localhost:{port}"
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    if not ip.is_loopback:
+        return None
+    return f"[{ip}]:{port}" if ip.version == 6 else f"{ip}:{port}"
+
+
 def _fetch_ls_conversations(limit: int = 100) -> list[dict[str, object]] | None:
     """Query Antigravity's local ConversationService for non-archived conversations."""
-    ls_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    ls_addr = _validate_loopback_address(os.environ.get("ANTIGRAVITY_LS_ADDRESS", ""))
     csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
     if not ls_addr or not csrf:
         return None
@@ -506,7 +642,7 @@ def _fetch_ls_conversations(limit: int = 100) -> list[dict[str, object]] | None:
             payload = json.loads(resp.read().decode("utf-8"))
         convs = payload.get("conversations")
         return convs if isinstance(convs, list) else []
-    except Exception:
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError):
         return None
 
 
@@ -544,14 +680,14 @@ def _load_db_conversation_meta() -> dict[str, dict[str, object]]:
                 "mtime": _parse_iso_epoch(str(last_mod or "")),
             }
         return meta
-    except Exception:
+    except (sqlite3.Error, OSError):
         return {}
     finally:
         if con is not None:
             try:
                 con.close()
-            except Exception:
-                pass
+            except sqlite3.Error as exc:
+                sys.stderr.write(f"response-exporter sqlite close error: {exc}\n")
 
 
 def _infer_project_from_transcript(conv_id: str, projects_map: dict[str, dict[str, object]]) -> str:
@@ -721,11 +857,6 @@ def list_projects_with_conversations(
         entry.pop("updated_at", None)
 
     return projects_list, entries
-
-
-def list_conversations(limit: int = 25) -> list[dict[str, object]]:
-    _, flat = list_projects_with_conversations(limit=limit)
-    return flat[:limit]
 
 
 def build_scoped_markdown(
@@ -1373,11 +1504,13 @@ def _apply_excel_header_footer(ws, meta: ExportMeta) -> None:
     ws.oddFooter.right.color = "64748B"
 
 
-def export_xlsx(md: str, dest: Path, meta: ExportMeta | None = None) -> Path:
-    wb = openpyxl.Workbook()
+def _build_spreadsheet_sheets(
+    md: str,
+    meta: ExportMeta | None = None,
+) -> list[tuple[str, str, list[list[str]]]]:
+    """Convert Markdown blocks into sanitized (kind, sheet_name, rows) tuples shared by Excel and Google Sheets."""
     used_names: set[str] = set()
     blocks = parse_markdown_blocks(md)
-
     tables: list[tuple[str, list[str], list[list[str]]]] = []
     summary_rows: list[tuple[str, str]] = []
     last_heading = "Overview"
@@ -1399,36 +1532,39 @@ def export_xlsx(md: str, dest: Path, meta: ExportMeta | None = None) -> Path:
         elif btype == "code":
             summary_rows.append((last_heading, str(b["text"])))
 
-    first_sheet_used = False
+    sheets: list[tuple[str, str, list[list[str]]]] = []
     for idx, (heading, headers, rows) in enumerate(tables, start=1):
         base_name = f"Table {idx}" if _GENERIC_TABLE_HEADING_RE.match(heading) else heading
         sheet_title = _unique_sheet_name(base_name, used_names)
-        ws = wb.active if not first_sheet_used else wb.create_sheet(title=sheet_title)
-        ws.title = sheet_title
-        first_sheet_used = True
-        ws.append([_safe_excel_val(h) for h in headers])
-        for row in rows:
-            ws.append([_safe_excel_val(v) for v in row])
-        _style_worksheet(ws)
+        sheet_rows = [[_safe_excel_val(h) for h in headers]]
+        sheet_rows.extend([_safe_excel_val(v) for v in row] for row in rows)
+        sheets.append(("table", sheet_title, sheet_rows))
 
-    if summary_rows or not first_sheet_used:
+    if summary_rows or not sheets:
         sum_title = _unique_sheet_name("Summary", used_names)
-        ws = wb.active if not first_sheet_used else wb.create_sheet(title=sum_title)
-        ws.title = sum_title
-        first_sheet_used = True
-        ws.append(["Section", "Content"])
-        for sec, content in summary_rows:
-            ws.append([_safe_excel_val(sec), _safe_excel_val(content)])
-        _style_worksheet(ws)
+        sum_rows = [["Section", "Content"]]
+        sum_rows.extend([_safe_excel_val(sec), _safe_excel_val(val)] for sec, val in summary_rows)
+        sheets.append(("summary", sum_title, sum_rows))
 
     if meta is not None:
         info_title = _unique_sheet_name("Export Info", used_names)
-        ws_info = wb.create_sheet(title=info_title)
-        ws_info.append(["Field", "Value"])
-        for field_name, field_val in _export_info_rows(meta):
-            ws_info.append([_safe_excel_val(field_name), _safe_excel_val(field_val)])
-        _style_worksheet(ws_info)
-        for ws in wb.worksheets:
+        info_rows = [["Field", "Value"]]
+        info_rows.extend([_safe_excel_val(k), _safe_excel_val(v)] for k, v in _export_info_rows(meta))
+        sheets.append(("info", info_title, info_rows))
+
+    return sheets
+
+
+def export_xlsx(md: str, dest: Path, meta: ExportMeta | None = None) -> Path:
+    wb = openpyxl.Workbook()
+    sheets = _build_spreadsheet_sheets(md, meta=meta)
+    for idx, (_, sheet_title, rows) in enumerate(sheets):
+        ws = wb.active if idx == 0 else wb.create_sheet(title=sheet_title)
+        ws.title = sheet_title
+        for row in rows:
+            ws.append(row)
+        _style_worksheet(ws)
+        if meta is not None:
             _apply_excel_header_footer(ws, meta)
 
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -1438,7 +1574,7 @@ def export_xlsx(md: str, dest: Path, meta: ExportMeta | None = None) -> Path:
 
 def _css_string(text: str) -> str:
     cleaned = re.sub(r"[\r\n]+", " ", text)
-    return cleaned.replace("\\", "\\\\").replace('"', '\\"')
+    return cleaned.replace("\\", "\\\\").replace('"', '\\"').replace("<", "\\3c ")
 
 
 def render_styled_html(md: str, title: str, meta: ExportMeta | None = None) -> str:
@@ -1541,6 +1677,7 @@ def render_styled_html(md: str, title: str, meta: ExportMeta | None = None) -> s
 <html lang="en">
 <head>
 <meta charset="utf-8"/>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';"/>
 <title>{html_lib.escape(title)}</title>
 <style>
 {page_css}
@@ -1698,18 +1835,19 @@ def export_json(
     """Export scoped turns and metadata as structured UTF-8 JSON."""
     turn_rows: list[dict[str, object]] = []
     for t in turns:
+        clean_answer = _sanitize_markdown_document(t.answer).strip()
         if scope == "last_answer":
             item: dict[str, object] = {
                 "turn_index": t.turn_index,
-                "answer": t.answer.strip(),
+                "answer": clean_answer,
             }
             if include_timestamps and t.answer_time:
                 item["answer_time"] = t.answer_time
         else:
             item = {
                 "turn_index": t.turn_index,
-                "question": t.question.strip(),
-                "answer": t.answer.strip(),
+                "question": _sanitize_markdown_document(t.question).strip(),
+                "answer": clean_answer,
             }
             if include_timestamps:
                 if t.question_time:
@@ -1794,65 +1932,21 @@ def stage_cloud_export(
     staged_files: list[dict[str, str]] = []
     if target == "gdocs":
         md_file = job_dir / f"{slug}.md"
-        clean_md = _sanitize_markdown_document(md).strip()
-        doc_md = clean_md
-        if meta is not None:
-            header_line = _format_header_text(meta)
-            footer_line = f"{meta.filename} | {meta.exported_at}"
-            doc_md = f"{header_line}\n\n---\n\n{clean_md}\n\n---\n\n{footer_line}\n"
-        md_file.write_text(doc_md, encoding="utf-8")
+        export_markdown(md, md_file, meta=meta)
         staged_files.append({"name": "Document", "path": str(md_file)})
     elif target == "gsheets":
-        blocks = parse_markdown_blocks(md)
-        used_names: set[str] = set()
-        last_heading = "Overview"
-        summary_rows: list[tuple[str, str]] = []
-        t_idx = 0
-        for b in blocks:
-            btype = b["type"]
-            if btype == "heading":
-                last_heading = _strip_inline_md(str(b["text"])) or "Section"
-                summary_rows.append((f"H{b['level']}", last_heading))
-            elif btype == "table":
-                t_idx += 1
-                base_name = f"Table {t_idx}" if _GENERIC_TABLE_HEADING_RE.match(last_heading) else last_heading
-                sheet_name = _unique_sheet_name(base_name, used_names)
-                csv_path = job_dir / f"sheet_{t_idx:02d}.csv"
-                with csv_path.open("w", encoding="utf-8", newline="") as f:
-                    writer = csv.writer(f)
-                    writer.writerow([_safe_excel_val(h) for h in b["headers"]])
-                    for row in b["rows"]:
-                        writer.writerow([_safe_excel_val(v) for v in row])
-                staged_files.append({"name": sheet_name, "path": str(csv_path)})
-            elif btype == "paragraph":
-                summary_rows.append((last_heading, _strip_inline_md(str(b["text"]))))
-            elif btype in ("ul", "ol"):
-                for item in b["items"]:
-                    summary_rows.append((last_heading, "• " + _strip_inline_md(str(item))))
-            elif btype == "quote":
-                summary_rows.append((last_heading, _strip_inline_md(str(b["text"]))))
-            elif btype == "code":
-                summary_rows.append((last_heading, str(b["text"])))
-
-        if summary_rows or not staged_files:
-            sum_name = _unique_sheet_name("Summary", used_names)
-            csv_path = job_dir / "sheet_summary.csv"
+        table_idx = 0
+        for kind, sheet_name, rows in _build_spreadsheet_sheets(md, meta=meta):
+            if kind == "table":
+                table_idx += 1
+                csv_path = job_dir / f"sheet_{table_idx:02d}.csv"
+            elif kind == "summary":
+                csv_path = job_dir / "sheet_summary.csv"
+            else:
+                csv_path = job_dir / "sheet_export_info.csv"
             with csv_path.open("w", encoding="utf-8", newline="") as f:
-                writer = csv.writer(f)
-                writer.writerow(["Section", "Content"])
-                for sec, val in summary_rows:
-                    writer.writerow([_safe_excel_val(sec), _safe_excel_val(val)])
-            staged_files.append({"name": sum_name, "path": str(csv_path)})
-
-        if meta is not None:
-            info_name = _unique_sheet_name("Export Info", used_names)
-            info_path = job_dir / "sheet_export_info.csv"
-            with info_path.open("w", encoding="utf-8", newline="") as f:
-                writer = csv.writer(f)
-                writer.writerow(["Field", "Value"])
-                for field_name, field_val in _export_info_rows(meta):
-                    writer.writerow([_safe_excel_val(field_name), _safe_excel_val(field_val)])
-            staged_files.append({"name": info_name, "path": str(info_path)})
+                csv.writer(f).writerows(rows)
+            staged_files.append({"name": sheet_name, "path": str(csv_path)})
     else:
         raise ValueError(f"Unsupported cloud target: {target}")
 
@@ -1878,6 +1972,11 @@ def stage_cloud_export(
     }
 
 
+def _is_safe_google_doc_url(url: str) -> bool:
+    parsed = urllib.parse.urlsplit((url or "").strip())
+    return parsed.scheme == "https" and (parsed.hostname or "").lower() == "docs.google.com"
+
+
 def read_cloud_job(job_id: str) -> dict[str, object]:
     if not job_id or "/" in job_id or "\\" in job_id or ".." in job_id:
         return {"status": "error", "error": "Invalid job ID."}
@@ -1885,9 +1984,15 @@ def read_cloud_job(job_id: str) -> dict[str, object]:
     if not status_file.is_file():
         return {"status": "error", "error": "Job not found."}
     try:
-        return json.loads(status_file.read_text(encoding="utf-8"))
-    except Exception as exc:
+        data = json.loads(status_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
         return {"status": "error", "error": str(exc)}
+    if not isinstance(data, dict):
+        return {"status": "error", "error": "Invalid job status payload."}
+    url = str(data.get("url") or "").strip()
+    if url and not _is_safe_google_doc_url(url):
+        return {"status": "error", "error": "Refused non-Google Docs/Sheets export URL."}
+    return data
 
 
 def run_local_export(
@@ -1901,7 +2006,7 @@ def run_local_export(
     conversation_title: str | None = None,
 ) -> dict[str, object]:
     cfg = load_config()
-    out_dir = Path(output_dir or str(cfg["output_dir"])).expanduser()
+    out_dir = _validate_output_dir(output_dir or str(cfg["output_dir"]))
     inc_ts = bool(cfg["include_timestamps"] if include_timestamps is None else include_timestamps)
     resolved_title = (conversation_title or "").strip() or _lookup_conversation_title(conv_id)
     slug, md, turns = build_scoped_markdown(
@@ -1972,8 +2077,8 @@ def open_exported_path(path_str: str, reveal: bool = False) -> dict[str, object]
     allowed_root = Path(str(cfg["output_dir"])).expanduser().resolve()
     target = Path(path_str).expanduser().resolve()
     is_allowed = target.is_relative_to(allowed_root) or target in _RECENT_EXPORTS
-    if not is_allowed or not target.exists():
-        raise ValueError("Refused to open path outside the configured export directory.")
+    if not is_allowed or not target.is_file() or target.suffix.lower() not in _ALLOWED_OPEN_EXTENSIONS:
+        raise ValueError("Refused to open unsupported or disallowed path.")
     cmd = ["open", "-R", str(target)] if reveal else ["open", str(target)]
     subprocess.run(cmd, check=True, timeout=10)
     return {"ok": True, "path": str(target), "revealed": reveal}

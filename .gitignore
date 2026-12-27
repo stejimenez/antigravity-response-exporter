@@ -6,6 +6,7 @@ venv/
 
 # Runtime & user state (never commit)
 config.json
+integrity.lock.json
 jobs/
 *.jsonl
 
